@@ -113,7 +113,7 @@ const observe = (h, state, setpoint = 30) => h.send('Smart Normalizer', {
     const h = harness();
     h.room('schlafzimmer').state.heating = 'off';
     const normalized = h.run('Smart Normalizer', h.observation('schlafzimmer', 'temperature', 8));
-    const decision = h.run('Heating Controller', normalized[0]);
+    const decision = h.run('Heating Controller', h.run('Store API', normalized[1])[0]);
     const request = h.run('Output Dispatcher', decision)[0];
     h.advance(900001);
     h.send('Store API', request);

@@ -160,7 +160,10 @@ device units and supported modes/setpoints before use.
 - Atomic state updates
 
 Outputs: controller evaluations, poll batches, window timer controls,
-command timer controls, and HA service calls (in that order).
+command timer controls, HA service calls, and state-publication notifications.
+Store API alone writes flow context; incoming configuration and prior state
+snapshots are cloned before updates. Learning uses scoped, revision-checked
+updates rather than mutating shared objects.
 
 ### 3. Message Dispatcher
 **Type**: Function  
@@ -182,8 +185,8 @@ entity: `attributes.current_temperature` is the measured room temperature;
 **Logic**:
 - Forwards window observations to the shared Store API path
 - Validates numeric sensor values without accepting partial strings such as `20C`
-- Updates store with latest readings
-- Emits incomplete/invalid readings too, allowing an explicit off decision
+- Routes readings to Store API for validation and state updates
+- Routes incomplete/invalid readings too, allowing an explicit off decision
 
 Window polls go to Store API as `WINDOW_STATE` actions. Climate events and
 polls share the same attribute normalization.
@@ -294,9 +297,11 @@ MQTT `active` reflects this accepted/observed mode (`null` while unknown);
 `desired_active`, `command_pending`, and `last_error` expose control intent
 and uncertainty rather than claiming the heater is already off.
 
-**Known dashboard limitation:** MQTT is an evaluation-time snapshot, not an
-immediate command-transition feed. Pending/error fields may lag Store API
-state until the next evaluation. Do not treat them as physical feedback.
+Store changes notify `State Publisher`, which reads the latest state at
+publication time. Requests, results, errors, timeouts, observations, and
+metadata changes therefore publish their actual pending/error state rather
+than a pre-request snapshot. `state_revision` is monotonic within a room's
+configuration lifetime. MQTT remains best-effort, not physical feedback.
 
 ### 10. Tick
 **Type**: Inject  

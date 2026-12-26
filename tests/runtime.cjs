@@ -11,7 +11,7 @@ function harness({ readings = true, service = 'success' } = {}) {
     let time = new Date(2026, 11, 21, 12).getTime();
     const context = new Map();
     const flow = { get: key => context.get(key), set: (key, value) => context.set(key, value) };
-    const commands = [], warnings = [], queued = [];
+    const commands = [], warnings = [], queued = [], publications = [];
     const timers = new Map(), heldNodes = new Set();
     class Clock extends Date {
         constructor(...args) { super(...(args.length ? args : [time])); }
@@ -39,6 +39,7 @@ function harness({ readings = true, service = 'success' } = {}) {
             return;
         }
         if (target.type === 'function') route(target, run(target.name, msg));
+        else if (target.type === 'mqtt out') publications.push(structuredClone(msg));
         else if (target.name === 'Set HA') {
             if (target.dataType === 'jsonata' && target.data.includes("Obsolete heating command")) {
                 // Model the Action node's configured JSONata guard at execution time.
@@ -121,6 +122,6 @@ function harness({ readings = true, service = 'success' } = {}) {
         route(source, error ? { ...structuredClone(msg), error: { message: error } } : structuredClone(msg));
     }
     return { run, send, event, poll, advance, room, init, commands, timers, warnings, off,
-        now: () => time, hold: name => heldNodes.add(name), releaseNext, respond, observation };
+        now: () => time, hold: name => heldNodes.add(name), releaseNext, respond, observation, publications };
 }
 module.exports = { harness, nodes, byName, byId, GRACE };

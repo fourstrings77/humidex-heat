@@ -22,7 +22,8 @@ for (const name of ['Window State', 'Heating State (Manual Override)']) {
     }
 }
 
-const room = config.rooms.schlafzimmer;
+const room = flow.get('heating_store').rooms.schlafzimmer;
+const roomState = () => flow.get('heating_store').rooms.schlafzimmer.state;
 function event(entityId, value) {
     return { topic: entityId, payload: value, data: { entity_id: entityId } };
 }
@@ -35,9 +36,9 @@ function update(msg) {
 }
 
 assert.equal(update(event(room.window_sensor, 'on')).value, 'on');
-assert(Number.isFinite(room.state.window_open_since));
+assert(Number.isFinite(roomState().window_open_since));
 update(event(room.window_sensor, 'off'));
-assert.equal(room.state.window_open_since, null);
+assert.equal(roomState().window_open_since, null);
 
 // Climate events preserve actual attributes and share poll normalization.
 for (const [mode, setpoint] of [['heat', 21], ['off', 5]]) {
@@ -47,11 +48,12 @@ for (const [mode, setpoint] of [['heat', 21], ['off', 5]]) {
     const outputs = run('Event Messenger', msg);
     assert.equal(outputs[0], null);
     assert.equal(outputs[1].type, 'manual_setpoint');
-    run('Smart Normalizer', outputs[1]);
-    assert.equal(room.state.manual_setpoint, setpoint);
-    assert.equal(room.state.thermostat_temperature, 19);
-    assert.equal(room.state.observed_mode, mode);
-    assert.equal(room.state.heating, 'unknown', 'observation parsing alone must not invent command success');
+    const observation = run('Smart Normalizer', outputs[1]);
+    run('Store API', observation[1]);
+    assert.equal(roomState().manual_setpoint, setpoint);
+    assert.equal(roomState().thermostat_temperature, 19);
+    assert.equal(roomState().observed_mode, mode);
+    assert.equal(roomState().heating, 'unknown', 'observation parsing alone must not invent command success');
 }
 
 assert.equal(run('Event Messenger', event('climate.unconfigured', 'heat')), null);
