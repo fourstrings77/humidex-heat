@@ -7,11 +7,11 @@ const byName = name => nodes.find(n => n.name === name);
 const byId = new Map(nodes.map(n => [n.id, n]));
 const GRACE = 120000;
 
-function harness({ readings = true, service = 'success' } = {}) {
-    let time = new Date(2026, 11, 21, 12).getTime();
+function harness({ readings = true, service = 'success', at = new Date(2026, 11, 21, 12) } = {}) {
+    let time = Number(at);
     const context = new Map();
     const flow = { get: key => context.get(key), set: (key, value) => context.set(key, value) };
-    const commands = [], warnings = [], queued = [];
+    const commands = [], warnings = [], queued = [], publications = [];
     const timers = new Map(), heldNodes = new Set();
     class Clock extends Date {
         constructor(...args) { super(...(args.length ? args : [time])); }
@@ -39,6 +39,7 @@ function harness({ readings = true, service = 'success' } = {}) {
             return;
         }
         if (target.type === 'function') route(target, run(target.name, msg));
+        else if (target.type === 'mqtt out') publications.push(structuredClone(msg));
         else if (target.name === 'Set HA') {
             if (target.dataType === 'jsonata' && target.data.includes("Obsolete heating command")) {
                 // Model the Action node's configured JSONata guard at execution time.
@@ -66,13 +67,14 @@ function harness({ readings = true, service = 'success' } = {}) {
     function observation(roomId, type, payload) {
         const key = { temperature: 'temp_sensor', humidity: 'humidity_sensor', window: 'window_sensor', manual_setpoint: 'heater_entity' }[type];
         return { roomId, type, payload, entityId: flow.get('heating_store')?.rooms[roomId]?.[key],
-            store_generation: flow.get('heating_generation') };
+            store_generation: flow.get('heating_generation'), issued_at: time };
     }
     function send(name, msg) {
         // Test injections represent newly-produced observations. Explicit old metadata stays old.
         if (name === 'Smart Normalizer' && !Object.hasOwn(msg, 'store_generation')) {
             msg = { ...observation(msg.roomId, msg.type, msg.payload), ...msg };
         }
+        if (name === 'Smart Normalizer' && !Object.hasOwn(msg, 'issued_at')) msg = { ...msg, issued_at: time };
         deliver(byName(name).id, msg);
     }
     function advance(ms) {
@@ -121,6 +123,6 @@ function harness({ readings = true, service = 'success' } = {}) {
         route(source, error ? { ...structuredClone(msg), error: { message: error } } : structuredClone(msg));
     }
     return { run, send, event, poll, advance, room, init, commands, timers, warnings, off,
-        now: () => time, hold: name => heldNodes.add(name), releaseNext, respond, observation };
+        now: () => time, hold: name => heldNodes.add(name), releaseNext, respond, observation, publications };
 }
 module.exports = { harness, nodes, byName, byId, GRACE };

@@ -2,12 +2,12 @@
 
 A sophisticated Node-RED flow for intelligent heating automation in Home Assistant, featuring adaptive learning, Humidex-based comfort control, and multi-room scheduling.
 
-> **Verification status:** local regression checks cover window control,
-> thermostat-only measurements, invalid/stale inputs, and command results/retries.
-> Node-RED, actual Trigger scheduling, and live HA execution still require the
-> manual checks below. Manual-override lifecycle, adaptive learning, and
-> overnight weekday selection remain known follow-up issues; descriptions
-> of those features below are not verification claims.
+> **Verification status:** offline boundary-simulation checks cover window
+> control, thermostat-only measurements, invalid/stale inputs, command
+> results/retries, observation ordering, schedules, manual overrides, and the
+> wired controller/dispatcher/tracker/store learning chain. They do not run
+> Node-RED, real Trigger scheduling, or the `Set HA` JSONata expression; those
+> still require the live checks below.
 
 ## 🌟 Features
 
@@ -125,6 +125,10 @@ The system is configured via the "Config & Init" inject node with the following 
   (default `900000`, 15 minutes; positive numeric milliseconds)
 - **command_retry_ms**: Service response timeout and subsequent retry backoff
   (default `30000`, 30 seconds; positive numeric milliseconds)
+- **manual_override_ms**: Maximum comfort override duration
+  (default `7200000`, two hours; positive numeric milliseconds)
+- **learning_window_ms**: Peak-collection window after a confirmed heat→off
+  stop (default `1800000`, 30 minutes; positive numeric milliseconds)
 
 Temperature inputs and the 30°C control command assume Celsius. Validate
 device units and supported modes/setpoints before use.
@@ -141,8 +145,7 @@ device units and supported modes/setpoints before use.
 **Purpose**: Central state management - the Single Source of Truth  
 **Actions**:
 - `INIT`: Initialize store with configuration
-- `UPDATE_ROOM_STATE`: Update specific room state
-- `EVENT_MESSAGE`: Process external events (window, manual override)
+- `UPDATE_ROOM_STATE`: Apply decision-guarded controller metadata
 - `WINDOW_STATE`: Process window observations from events or polling
 - `WINDOW_TIMEOUT`: Reevaluate a still-open room when its grace timer expires
 - `CHECK_HEALTH`: Reevaluate all rooms without waiting for successful polls
@@ -160,7 +163,10 @@ device units and supported modes/setpoints before use.
 - Atomic state updates
 
 Outputs: controller evaluations, poll batches, window timer controls,
-command timer controls, and HA service calls (in that order).
+command timer controls, HA service calls, and state-publication notifications.
+Store API alone writes flow context; incoming configuration and prior state
+snapshots are cloned before updates. Learning uses scoped, revision-checked
+updates rather than mutating shared objects.
 
 ### 3. Message Dispatcher
 **Type**: Function  
@@ -182,8 +188,8 @@ entity: `attributes.current_temperature` is the measured room temperature;
 **Logic**:
 - Forwards window observations to the shared Store API path
 - Validates numeric sensor values without accepting partial strings such as `20C`
-- Updates store with latest readings
-- Emits incomplete/invalid readings too, allowing an explicit off decision
+- Routes readings to Store API for validation and state updates
+- Routes incomplete/invalid readings too, allowing an explicit off decision
 
 Window polls go to Store API as `WINDOW_STATE` actions. Climate events and
 polls share the same attribute normalization.
@@ -206,15 +212,38 @@ polls share the same attribute normalization.
 - Checks current time against room schedules
 - Falls back to weekday/weekend defaults
 - Supports overnight schedules (e.g., 21:00-02:00)
+- Overnight intervals belong to their starting weekday, including after
+  midnight and across Saturday/Sunday. Ends are exclusive; highest target
+  wins overlaps. `start == end` describes a 24-hour interval.
+- Schedule identities remain stable across an overnight midnight. Queued
+  heat decisions expire at the next time boundary instead of carrying the
+  old target into a later interval.
 
 #### Manual Override Detection
-- Detects when user manually changes thermostat
-- Exempts control commands (30°C = heat, 5°C = off)
-- Overrides schedule with manual setpoint if deviation > hysteresis + 0.5
+- Only actual setpoint changes in climate events create an override.
+  Startup polling and measurement-only attribute events do not.
+- Targets strictly between 5 and 30 are accepted; 5/30 are reserved control
+  values. Mode-only changes remain schedule-owned.
+- The target uses the room's control metric: humidex in external-sensor
+  mode, °C in thermostat-only mode.
+- Automation may return the TRV display to 30 while retaining the chosen
+  comfort target in Store/MQTT. Its own echoes never reset/extend the override.
+- Override ends at the next schedule transition or after two hours,
+  whichever comes first. The same overnight interval survives midnight.
+  Expiry is applied on evaluation (normally within a safety-tick interval);
+  queued commands and metadata cannot outlive their decision deadline.
+- Clear immediately by sending this message to Store API:
+
+```javascript
+{ action: "CLEAR_MANUAL_OVERRIDE", payload: { roomId: "schlafzimmer" } }
+```
+
+Window and sensor safety rules still take precedence over manual targets.
 
 #### Window Logic
 - Grace period: 2 minutes before shutting off heat
-- Store API tracks window open duration for events and polls
+- Store API tracks window open duration for events and polls; polls issued
+  before a newer observation cannot overwrite it
 - A per-room `Window Grace` Trigger node reevaluates the controller at expiry
 - Closing cancels that room's timer and immediately reevaluates its schedule
 - Repeated open readings do not extend the original deadline
@@ -222,9 +251,18 @@ polls share the same attribute normalization.
 - Window shutdown does not require temperature or humidity readings
 
 #### Adaptive Learning
-- Adjusts stop threshold based on learned overshoot
-- Prevents temperature overshooting target
-- Applies exponential moving average (90% old, 10% new)
+- Only confirmed `heat`→`off` transitions caused by an adaptive/normal stop
+  start a learning cycle; window, sensor, and heater safety stops cancel it
+- Collects the peak of the actual control value during
+  `learning_window_ms` (default 30 minutes), then applies exactly one EMA
+  update: `new = (old × 0.9) + (overshoot × 0.1)`
+- Ignores anomalous overshoots above 3; rounds to 0.001 to preserve small
+  overshoots; changes to the learned threshold invalidate queued decisions
+- Learned offset is capped at `min(2, hysteresis - 0.2)`, keeping a
+  non-overlapping start/stop band (`start = target - hyst`,
+  `stop >= start + 0.2`)
+- Requires external temperature/humidity sensors and
+  `adaptive_learning: true`; starts as `learned_overshoot: 0`
 
 **Output**:
 ```javascript
@@ -254,14 +292,16 @@ polls share the same attribute normalization.
 4. **MQTT**: Publishes state for external monitoring
 
 ### 8. Overshoot Tracker
-**Type**: Function  
-**Purpose**: Adaptive learning algorithm  
+**Type**: Function
+**Purpose**: Adaptive learning algorithm
 **Algorithm**:
-1. Records temperature when heating stops
-2. Tracks peak temperature after stop
-3. Calculates overshoot (peak - stop_value)
-4. Updates learned offset with EMA: `new = (old × 0.9) + (overshoot × 0.1)`
-5. Caps overshoot at 3.0°C to ignore anomalies
+1. Verifies decision revisions, data validity, and confirmed store heating mode
+2. Starts a cycle on a confirmed `heat`→`off` adaptive/normal stop
+3. Tracks the peak actual control value within `learning_window_ms`
+4. On window expiry or the next heat start, updates once with
+   `new = (old × 0.9) + (overshoot × 0.1)` and clears the cycle
+5. Ignores overshoots above 3; cancels cycles on safety stops
+6. Sends a scoped `LEARNING_UPDATE` action to Store API
 
 ### 9. Set HA
 **Type**: api-call-service  
@@ -294,9 +334,11 @@ MQTT `active` reflects this accepted/observed mode (`null` while unknown);
 `desired_active`, `command_pending`, and `last_error` expose control intent
 and uncertainty rather than claiming the heater is already off.
 
-**Known dashboard limitation:** MQTT is an evaluation-time snapshot, not an
-immediate command-transition feed. Pending/error fields may lag Store API
-state until the next evaluation. Do not treat them as physical feedback.
+Store changes notify `State Publisher`, which reads the latest state at
+publication time. Requests, results, errors, timeouts, observations, and
+metadata changes therefore publish their actual pending/error state rather
+than a pre-request snapshot. `state_revision` is monotonic within a room's
+configuration lifetime. MQTT remains best-effort, not physical feedback.
 
 ### 10. Tick
 **Type**: Inject  
@@ -434,6 +476,12 @@ Before deploying, verify in an authorized test Node-RED runtime:
 12. Delay two service replies around a safety-off change: a late heat success
     must cause a newly issued corrective off. An older off acknowledgement
     must not erase that newer uncertainty.
+13. In an external-sensor room with `adaptive_learning: true`, verify one EMA
+    update per completed heat→off cycle, no training on window/sensor stops,
+    and a start/stop band that stays non-overlapping at high learned overshoot.
+14. Confirm an actual user setpoint change survives a 30°C automation echo and
+    ends at the next schedule transition or after `manual_override_ms`;
+    startup polls and measurement-only events must not create an override.
 
 Removing or retargeting a room does not automatically shut down its old
 heater. Explicitly manage the old device before changing ownership/configuration.
@@ -453,21 +501,22 @@ This provides a more accurate measure of perceived temperature than simple therm
 ### Adaptive Learning Example
 
 ```
-Target: 21°C, Hysteresis: 1°C
+Target humidex: 21, Hysteresis: 1, learning_window_ms: 1800000
 
-Cycle 1:
-- Heat stops at 22°C (target + hysteresis)
-- Temperature peaks at 23.5°C
-- Overshoot: 1.5°C
-- Learned offset: 0.15°C (1.5 × 0.1)
+Cycle 1 (classic stop before learning takes effect):
+- Heat stops at 22.0
+- Peak during the collection window: 23.5
+- Overshoot: 1.5
+- Learned offset: 0.15 (1.5 × 0.1)
 
 Cycle 2:
-- Heat stops at 20.85°C (21 - 0.15)
-- Temperature peaks at 22.0°C
-- Overshoot: 1.15°C
-- Learned offset: 0.25°C ((0.15 × 0.9) + (1.15 × 0.1))
+- Start threshold: 20.0, stop threshold: 20.85 (21 - 0.15)
+- Peak during the collection window: 22.0
+- Overshoot: 1.15
+- Learned offset: 0.25 ((0.15 × 0.9) + (1.15 × 0.1))
 
-Over time, the system converges to optimal stop point.
+Learned offset stays at or below `min(2, hysteresis - 0.2)`, so the stop
+threshold never drops into or below the start threshold.
 ```
 
 ## 🤝 Contributing

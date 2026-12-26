@@ -7,8 +7,8 @@ const context = new Map();
 const flow = { get: key => context.get(key), set: (key, value) => context.set(key, value) };
 const node = { status() {}, warn() {}, error() {} };
 const run = (name, msg) => new Function('msg', 'flow', 'node', byName(name).func)(msg, flow, node);
-const config = JSON.parse(byName('Config & Init').payload);
-run('Store API', { action: 'INIT', payload: config });
+run('Store API', { action: 'INIT', payload: JSON.parse(byName('Config & Init').payload) });
+const config = flow.get('heating_store');
 const polls = run('Store API', { action: 'TICK' })[1];
 const dispatched = run('Message Dispatcher', polls).flat();
 assert(dispatched.every(m => typeof m.entityId === 'string' && m.entityId.length > 0),
@@ -28,8 +28,9 @@ function measure(current, setpoint) {
         entity_id: config.rooms.Bad.heater_entity, state: 'heat',
         attributes: { current_temperature: current, temperature: setpoint }
     } });
-    assert(outputs?.[0], 'classic room must emit without external temp/humidity');
-    return run('Heating Controller', outputs[0]).payload;
+    assert(outputs?.[1], 'classic observation must route without external temp/humidity');
+    const snapshot = run('Store API', outputs[1])[0];
+    return run('Heating Controller', snapshot).payload;
 }
 let result = measure(18, 30);
 assert.equal(result.has_external_sensors, false);
@@ -44,13 +45,13 @@ assert.equal(result.value, 21);
 assert.equal(result.nextState, 'off');
 
 // An external room remains in humidex mode even if it also has thermostat readings.
-const room = config.rooms.schlafzimmer;
+const room = flow.get('heating_store').rooms.schlafzimmer;
 Object.assign(room.state, { temperature: 18, humidity: 50, heating: 'off' });
 const external = run('Smart Normalizer', { roomId: 'schlafzimmer', type: 'manual_setpoint',
     entityId: room.heater_entity, store_generation: flow.get('heating_generation'), payload: {
     entity_id: room.heater_entity, state: 'off', attributes: { current_temperature: 35, temperature: 30 }
 } });
-result = run('Heating Controller', external[0]).payload;
+result = run('Heating Controller', run('Store API', external[1])[0]).payload;
 assert.equal(result.has_external_sensors, true);
 assert.notEqual(result.value, 35, 'external mode must not use thermostat measurement');
 console.log('PASS: thermostat-only measurements, setpoint separation, explicit sensor modes, absent sensor IDs');

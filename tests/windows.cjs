@@ -113,7 +113,19 @@ const { harness, nodes, byName, byId, GRACE } = require('./runtime.cjs');
     h.send('Store API', { action: 'EVENT_MESSAGE', payload: {
         entityId: h.room('kinderzimmer').window_sensor, type: 'window', value: 'on'
     } });
-    assert.equal(h.room('kinderzimmer').state.window, true, 'legacy events use shared window path');
+    assert.notEqual(h.room('kinderzimmer').state.window, true, 'legacy event action is ignored');
+}
+{
+    const h = harness();
+    const stale = h.observation('schlafzimmer', 'window', 'off');
+    h.event('schlafzimmer', 'on');
+    h.advance(GRACE);
+    assert.equal(h.off().length, 1);
+    const count = h.commands.length;
+    h.send('Smart Normalizer', stale);
+    h.send('Store API', { action: 'CHECK_HEALTH' });
+    assert.equal(h.room('schlafzimmer').state.window, true, 'stale closed poll cannot clear an open window');
+    assert.equal(h.commands.length, count, 'stale closed poll cannot re-energize heating');
 }
 const trigger = byName('Window Grace');
 assert.equal(trigger.type, 'trigger');
