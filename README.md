@@ -209,6 +209,12 @@ polls share the same attribute normalization.
 - Checks current time against room schedules
 - Falls back to weekday/weekend defaults
 - Supports overnight schedules (e.g., 21:00-02:00)
+- Overnight intervals belong to their starting weekday, including after
+  midnight and across Saturday/Sunday. Ends are exclusive; highest target
+  wins overlaps. `start == end` describes a 24-hour interval.
+- Schedule identities remain stable across an overnight midnight. Queued
+  heat decisions expire at the next time boundary instead of carrying the
+  old target into a later interval.
 
 #### Manual Override Detection
 - Detects when user manually changes thermostat

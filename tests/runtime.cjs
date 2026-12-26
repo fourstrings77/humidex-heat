@@ -7,8 +7,8 @@ const byName = name => nodes.find(n => n.name === name);
 const byId = new Map(nodes.map(n => [n.id, n]));
 const GRACE = 120000;
 
-function harness({ readings = true, service = 'success' } = {}) {
-    let time = new Date(2026, 11, 21, 12).getTime();
+function harness({ readings = true, service = 'success', at = new Date(2026, 11, 21, 12) } = {}) {
+    let time = Number(at);
     const context = new Map();
     const flow = { get: key => context.get(key), set: (key, value) => context.set(key, value) };
     const commands = [], warnings = [], queued = [], publications = [];

@@ -40,7 +40,7 @@ JSON remains the production artifact; no new build system.
 
 - [x] #9: failing purity/immutability/counter checks → central Store actions →
   `node tests/run.cjs`, diff check → commit.
-- [ ] #8: Sunday/Monday and Saturday/Sunday overnight, exclusion boundaries,
+- [x] #8: Sunday/Monday and Saturday/Sunday overnight, exclusion boundaries,
   overlaps and queued expiry RED→GREEN → full suite → commit.
 - [ ] #6: real user change, startup/echo suppression, persistence, timeout,
   schedule reset, explicit clear, stale queued target RED→GREEN → full suite →
