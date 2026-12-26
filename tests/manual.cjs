@@ -15,7 +15,7 @@ function latestDecision(h) {
 }
 {
     const h = harness();
-    h.send('Smart Normalizer', { roomId: 'schlafzimmer', type: 'manual_setpoint', payload: entity(h, 22) });
+    h.send('Smart Normalizer', { roomId: 'schlafzimmer', type: 'manual_setpoint', payload: entity(h, 22), previous_setpoint: 30 });
     assert.equal(h.room('schlafzimmer').state.target, 17, 'startup polling is not a user override');
     change(h, 22, 22);
     assert.equal(h.room('schlafzimmer').state.manual_override, false, 'measurement-only event is not a user change');
