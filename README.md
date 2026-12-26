@@ -2,6 +2,13 @@
 
 A sophisticated Node-RED flow for intelligent heating automation in Home Assistant, featuring adaptive learning, Humidex-based comfort control, and multi-room scheduling.
 
+> **Verification status:** local regression checks cover window control,
+> thermostat-only measurements, invalid/stale inputs, and command results/retries.
+> Node-RED, actual Trigger scheduling, and live HA execution still require the
+> manual checks below. Manual-override lifecycle, adaptive learning, and
+> overnight weekday selection remain known follow-up issues; descriptions
+> of those features below are not verification claims.
+
 ## 🌟 Features
 
 - **Dual Sensor Modes**: Supports both external temperature/humidity sensors (Humidex calculation) and classic thermostat-only operation
@@ -114,6 +121,13 @@ The system is configured via the "Config & Init" inject node with the following 
 - **temp_sensor**: External temperature sensor (set to `null` for thermostat-only mode)
 - **humidity_sensor**: External humidity sensor (set to `null` for thermostat-only mode)
 - **window_sensor**: Binary sensor for window contact
+- **sensor_max_age_ms**: Maximum age of a successful HA observation
+  (default `900000`, 15 minutes; positive numeric milliseconds)
+- **command_retry_ms**: Service response timeout and subsequent retry backoff
+  (default `30000`, 30 seconds; positive numeric milliseconds)
+
+Temperature inputs and the 30°C control command assume Celsius. Validate
+device units and supported modes/setpoints before use.
 
 ## 🔍 Node Descriptions
 
@@ -129,6 +143,13 @@ The system is configured via the "Config & Init" inject node with the following 
 - `INIT`: Initialize store with configuration
 - `UPDATE_ROOM_STATE`: Update specific room state
 - `EVENT_MESSAGE`: Process external events (window, manual override)
+- `WINDOW_STATE`: Process window observations from events or polling
+- `WINDOW_TIMEOUT`: Reevaluate a still-open room when its grace timer expires
+- `CHECK_HEALTH`: Reevaluate all rooms without waiting for successful polls
+- `REQUEST_COMMAND`: Deduplicate and validate a current desired command
+- `COMMAND_RESULT`: Process correlated service success/error
+- `COMMAND_TIMEOUT`: Treat a missing service result as uncertain failure
+- `RETRY_ROOM`: Reevaluate current state after backoff; never replay an old target
 - `TICK`: Generate polling requests for all sensors
 - `DUMP_STORE`: Debug output of entire store
 
@@ -137,6 +158,9 @@ The system is configured via the "Config & Init" inject node with the following 
 - Builds `room_by_heater` lookup table for entity-to-room mapping
 - Tracks state changes with timestamps
 - Atomic state updates
+
+Outputs: controller evaluations, poll batches, window timer controls,
+command timer controls, and HA service calls (in that order).
 
 ### 3. Message Dispatcher
 **Type**: Function  
@@ -148,14 +172,21 @@ The system is configured via the "Config & Init" inject node with the following 
 **Purpose**: Query current state from Home Assistant entities  
 **Configuration**: Uses `{{entityId}}` template from incoming message
 
+Absent sensor IDs are skipped. `Poll Manual` returns the complete climate
+entity: `attributes.current_temperature` is the measured room temperature;
+`attributes.temperature` is the thermostat setpoint.
+
 ### 5. Smart Normalizer
 **Type**: Function  
 **Purpose**: Normalizes sensor data and aggregates room state  
 **Logic**:
-- Converts window states to boolean
-- Parses numeric sensor values
+- Forwards window observations to the shared Store API path
+- Validates numeric sensor values without accepting partial strings such as `20C`
 - Updates store with latest readings
-- Emits complete room state when temp + humidity available
+- Emits incomplete/invalid readings too, allowing an explicit off decision
+
+Window polls go to Store API as `WINDOW_STATE` actions. Climate events and
+polls share the same attribute normalization.
 
 ### 6. Heating Controller
 **Type**: Function  
@@ -165,6 +196,11 @@ The system is configured via the "Config & Init" inject node with the following 
 #### Sensor Handling
 - **Humidex Mode**: Calculates thermal comfort from temp + humidity
 - **Classic Mode**: Uses thermostat's internal temperature only
+- Mode is selected by room configuration. A broken external sensor never
+  silently switches the room to thermostat-only control.
+- Missing, non-finite, out-of-range, or expired required readings request off.
+  Valid ranges: temperature -40..80°C, humidity 0..100%.
+- A fresh, available climate observation is also required before heating.
 
 #### Schedule Evaluation
 - Checks current time against room schedules
@@ -178,8 +214,12 @@ The system is configured via the "Config & Init" inject node with the following 
 
 #### Window Logic
 - Grace period: 2 minutes before shutting off heat
-- Tracks window open duration
-- Maintains heating during brief openings
+- Store API tracks window open duration for events and polls
+- A per-room `Window Grace` Trigger node reevaluates the controller at expiry
+- Closing cancels that room's timer and immediately reevaluates its schedule
+- Repeated open readings do not extend the original deadline
+- Maintains heating during brief openings only while readings remain healthy
+- Window shutdown does not require temperature or humidity readings
 
 #### Adaptive Learning
 - Adjusts stop threshold based on learned overshoot
@@ -194,7 +234,7 @@ The system is configured via the "Config & Init" inject node with the following 
   value: 19.5,              // Current Humidex or temperature
   target: 21,               // Target temperature
   nextState: "heat|off",
-  currentState: "heat|off",
+  currentState: "heat|off|unknown",
   changed: true|false,
   reason: "heating_to_21",
   manual_override: false,
@@ -208,8 +248,8 @@ The system is configured via the "Config & Init" inject node with the following 
 **Type**: Function  
 **Purpose**: Routes controller output to appropriate handlers  
 **Outputs**:
-1. **Home Assistant**: Commands to change thermostat state (only if changed)
-2. **Store Update**: Persists new state to SSOT
+1. **Command Request**: Sends current decision to Store API for reconciliation
+2. **Store Update**: Records desired state/metadata, not unacknowledged heating
 3. **Learning**: Feeds overshoot tracker
 4. **MQTT**: Publishes state for external monitoring
 
@@ -230,25 +270,62 @@ The system is configured via the "Config & Init" inject node with the following 
 - `climate.set_temperature`: Heat mode with temp=30°C
 - `climate.set_hvac_mode`: Off mode
 
+Success output and scoped Catch errors feed `Command Result` → Store API.
+`msg.command` correlation metadata must survive the service node.
+Queueing while disconnected is disabled; retries recompute the current
+decision. A successful response proves HA service acceptance, not physical
+valve movement.
+
+Set HA's configured **JSONata assertion** rechecks pending command ID,
+configuration, window/data revisions, uncertainty epoch, and heat expiry
+when the Action node processes the message. Input overrides are blocked so
+the assertion cannot be replaced by incoming service data. Obsolete queued
+calls are cancelled before invocation. Calls already issued to HA cannot
+be revoked; late results trigger reconciliation. Older replies cannot clear
+an uncertainty epoch that arose after those commands were issued.
+
+Store state separates `desired_heating`, `pending_command`, `heating`,
+observed mode/setpoint, and `last_error`. `heating` starts as `unknown`,
+then reflects a successful service command or a matching fresh observation.
+Failed or timed-out calls do not confirm a new mode; they force reconciliation
+because a lost response does not prove that the heater ignored the request.
+
+MQTT `active` reflects this accepted/observed mode (`null` while unknown);
+`desired_active`, `command_pending`, and `last_error` expose control intent
+and uncertainty rather than claiming the heater is already off.
+
+**Known dashboard limitation:** MQTT is an evaluation-time snapshot, not an
+immediate command-transition feed. Pending/error fields may lag Store API
+state until the next evaluation. Do not treat them as physical feedback.
+
 ### 10. Tick
 **Type**: Inject  
 **Purpose**: Triggers polling cycle every 5 minutes  
 **Interval**: 300 seconds
+
+`Safety Tick` independently reevaluates health every 60 seconds. Observation
+age is measured since successful normalization of a HA reading—not since a
+physical sensor last transmitted. A frozen numeric value still cached by HA
+cannot be detected by this timer alone. Staleness cutoff occurs on the next
+evaluation, at most roughly one safety interval after the configured age
+while Node-RED is running.
+
+Fail-off prevents blind heating but is **not frost protection**. Retain
+independent device-level frost protection and monitor persistent errors.
 
 ### 11. Event Nodes (Window State, Heating State)
 **Type**: server-state-changed  
 **Purpose**: Real-time event handling for immediate response  
 **Monitored Events**:
 - Window contact changes
-- Manual thermostat adjustments
+- Climate mode and attribute updates for every configured heater
 
 ### 12. Event Messenger
 **Type**: Function  
 **Purpose**: Processes real-time events and updates store  
 **Handles**:
-- Window open/close with grace period logic
-- Manual override detection
-- Immediate state updates
+- Window open/close forwarded to Store API
+- Actual climate entities forwarded to Smart Normalizer (no invented 30/5 setpoints)
 
 ## 🔧 How It Works
 
@@ -256,27 +333,110 @@ The system is configured via the "Config & Init" inject node with the following 
 
 1. **Initialization**: Config & Init injects configuration → Store API creates initial state
 2. **Lookup Table**: Store API builds entity-to-room mapping
-3. **First Tick**: Tick node triggers first sensor poll after 5 minutes
+3. **First Poll**: INIT immediately requests configured sensors and heater state;
+   five-minute ticks continue thereafter. Heating is not assumed off at startup.
 
 ### Normal Operation Cycle (Every 5 Minutes)
 
 ```
 Tick → Store API (TICK) → Message Dispatcher → Poll Nodes
   ↓
-Smart Normalizer → Heating Controller → Output Dispatcher
-  ↓                                            ↓
-Store Update                              Home Assistant Commands
-  ↓                                            ↓
-Overshoot Tracker                         MQTT Publish
+Smart Normalizer → Heating Controller → Output Dispatcher → Store API
+                                                ↓              ↓
+                                       Learning / MQTT       Set HA
+                                                               ↓
+                                                      Command Result
+                                                               ↓
+                                                          Store API
 ```
 
 ### Event-Driven Updates
 
 ```
-Window Opens → Event Messenger → Store API (UPDATE_ROOM_STATE)
-    ↓
-Triggers new controller evaluation → Heating turns off after grace period
+Window Event → Event Messenger ───────────────┐
+                                            ↓
+Window Poll → Smart Normalizer → Store API (WINDOW_STATE)
+                                  ↓                   ↓
+                          Heating Controller    Window Grace
+                                  ↓             (per-room timer)
+                          Output Dispatcher           ↓
+                                  ↓          Store API (WINDOW_TIMEOUT)
+                            HA command                ↓
+                                              Heating Controller
 ```
+
+Store API updates `window` and `window_open_since`, not `heating`.
+Only the controller/dispatcher/Store API command path issues heater
+commands. Expiry messages for closed/reopened rooms are ignored;
+initialization cancels existing timer streams. Evaluations carry window
+revisions, observation revisions, expiry times, and store generations so
+queued obsolete decisions cannot energize a room after data/window changes
+or initialization.
+Incoming polls also carry their original configuration generation and entity
+ID; stale replies are rejected before updating any reading or window state.
+Heat decisions during window grace expire at the grace deadline, even when
+their comfort observations would otherwise remain fresh.
+Invalid window readings
+(`unknown`, `unavailable`, or unrecognized values) are ignored rather
+than treated as closed.
+
+If polling first discovers an already-open window, grace starts at that
+observation. The flow cannot determine how long it was open before startup.
+Normal schedule resumption requires fresh, valid readings. Lost observations
+can therefore request off before the window grace period expires.
+
+### Local Checks
+
+Run without connecting to Home Assistant:
+
+```sh
+node tests/run.cjs
+```
+
+These exercise the exported Function-node code and assert flow wiring.
+The checks use a deterministic clock and simulate Trigger/service boundaries;
+they do **not** run Node-RED or confirm live service execution. The Action
+node's JSONata guard policy is modeled in JavaScript and its configuration
+is asserted; **the JSONata expression itself is not executed locally** because
+no JSONata engine is installed. It must pass the runtime checks below.
+
+Before deploying, verify in an authorized test Node-RED runtime:
+
+1. `Window Grace` sends nothing immediately, then the original payload after
+   two minutes; delay override is enabled, extension is disabled, and
+   streams are independent by `msg.topic`.
+2. Keep a heated room's window open: observe an off command after two minutes,
+   without waiting for the next five-minute poll.
+3. Close before expiry: no delayed off command. Reopen: a fresh two-minute grace.
+4. Open two rooms at different times: each expires independently; closing
+   one does not cancel the other's timer.
+5. Confirm an open window still generates an off command without comfort
+    readings, and closing reevaluates the schedule with available readings.
+6. In thermostat-only mode, change measured temperature independently of
+   setpoint; verify measured temperature drives the controller.
+7. Test `unavailable`, missing, and expired readings. Expect off intent and
+   no blind heat; restore fresh observations and confirm normal recovery.
+8. Disconnect HA or reject a service call: `heating` must not falsely confirm
+   the request. Check `last_error`, pending timeout/backoff, and retry using
+   the **current** room/window decision after reconnection.
+9. Verify `Command Watchdog` uses independent `msg.topic` streams, no immediate
+   output, original delayed payload, delay override enabled, no extension,
+   and a 30-second fallback. Check Set HA success and Catch paths retain
+   `msg.command`; verify the targeted heater actually responds.
+10. Restart with an already-heating thermostat: confirm immediate polling
+    and reconciliation, with no startup assumption that the physical heater
+    is off.
+11. Verify Set HA's JSONata assertion in the test runtime: a current command
+    invokes the correct service; a superseded, reinitialized, removed-room,
+    expired-sensor, or expired-window heat command does not invoke HA.
+    Its Catch result must contain `Obsolete heating command` and retain
+    `msg.command`, allowing cancellation without confirming success.
+12. Delay two service replies around a safety-off change: a late heat success
+    must cause a newly issued corrective off. An older off acknowledgement
+    must not erase that newer uncertainty.
+
+Removing or retargeting a room does not automatically shut down its old
+heater. Explicitly manage the old device before changing ownership/configuration.
 
 ### Humidex Calculation
 
@@ -375,7 +535,9 @@ We're particularly interested in:
 - Review Event Messenger debug output
 
 **Window grace period too short/long**
-- Adjust `WINDOW_GRACE_MS` in Heating Controller (default: 120000ms = 2 minutes)
+- Keep `WINDOW_GRACE_MS` in Store API and Heating Controller consistent
+  (default: 120000ms = 2 minutes). Store API supplies the remaining delay to
+  `Window Grace`; its two-minute editor setting is a fallback.
 
 ## 📄 License
 

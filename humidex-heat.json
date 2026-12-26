@@ -42,8 +42,8 @@
         "type": "function",
         "z": "fcf1a8e2d668cc6b",
         "name": "Store API",
-        "func": "const STORE_KEY = 'heating_store';\nconst ROOM_LOOKUP_KEY = \"room_by_heater\";\n\nconst ACTION = msg.action || 'INIT';\nconst payload = msg.payload || {};\n\nfunction now() { return new Date().toISOString(); }\n\nfunction updateLookup(store) {\n    const lookup = {};\n    for (const [roomId, room] of Object.entries(store.rooms)) {\n        if (room.heater_entity) lookup[room.heater_entity] = roomId;\n        if (room.temp_sensor) lookup[room.temp_sensor] = roomId;\n        if (room.humidity_sensor) lookup[room.humidity_sensor] = roomId;\n        if (room.window_sensor) lookup[room.window_sensor] = roomId;\n    }\n    flow.set(ROOM_LOOKUP_KEY, lookup);\n}\n\nswitch (ACTION) {\n    case 'INIT':\n        for (const room of Object.values(payload.rooms)) {\n            if (!room.state) {\n                room.state = { \n                    heating: 'off', \n                    toggles: 0, \n                    learned_overshoot: 0, \n                    lastChange: now(),\n                    window_open_since: null,\n                    manual_override: null\n                };\n            }\n        }\n        flow.set(STORE_KEY, payload);\n        updateLookup(payload);\n        node.status({fill:\"green\",shape:\"dot\",text:\"Store Ready\"});\n        break;\n\n    case 'UPDATE_ROOM_STATE':\n        const store = flow.get(STORE_KEY);\n        if (store && store.rooms[payload.roomId]) {\n            const room = store.rooms[payload.roomId];\n            if (room.state.heating !== payload.state.heating) {\n                room.state.toggles++;\n            }\n            room.state = { ...room.state, ...payload.state, lastChange: now() };\n            flow.set(STORE_KEY, store);\n        }\n        break;\n\n    case 'EVENT_MESSAGE':\n        // payload: { entityId, type, value }\n        const storeEv = flow.get(STORE_KEY);\n        const lookup = flow.get(ROOM_LOOKUP_KEY);\n        if (!storeEv || !lookup) break;\n\n        const roomId = lookup[payload.entityId];\n        if (!roomId) break;\n\n        const roomEv = storeEv.rooms[roomId];\n        switch(payload.type) {\n            case 'window':\n                roomEv.state.window_open_since = payload.value === 'on' ? Date.now() : null;\n                break;\n            case 'manual_setpoint':\n                roomEv.state.manual_override = payload.value;\n                break;\n            default:\n                break;\n        }\n        flow.set(STORE_KEY, storeEv);\n        break;\n\n    case 'TICK':\n        const config = flow.get(STORE_KEY);\n        if (!config) return null;\n        const poll = [];\n        for (const [id, r] of Object.entries(config.rooms)) {\n            poll.push({ type: 'temperature', roomId: id, entityId: r.temp_sensor });\n            poll.push({ type: 'humidity', roomId: id, entityId: r.humidity_sensor });\n            poll.push({ type: 'window', roomId: id, entityId: r.window_sensor });\n            poll.push({ type: 'manual_setpoint', roomId: id, entityId: r.heater_entity });\n        }\n        return [null, { payload: poll }];\n\n    case 'DUMP_STORE':\n        node.warn(flow.get(STORE_KEY));\n        return null;\n}\n\nreturn [msg, null];",
-        "outputs": 2,
+        "func": "const STORE_KEY = 'heating_store';\nconst WINDOW_GRACE_MS = 120000;\nconst action = msg.action || 'INIT';\nconst p = msg.payload || {};\nconst iso = () => new Date().toISOString();\nconst generation = () => flow.get('heating_generation');\nconst retryMs = room => Number.isFinite(room.command_retry_ms) && room.command_retry_ms > 0 ? room.command_retry_ms : 30000;\n\nfunction evaluateRoom(store, roomId) {\n    const room = store.rooms[roomId], st = room.state;\n    return { payload: {\n        roomId, temperature: st.temperature, humidity: st.humidity,\n        windowOpen: st.window === true, window_revision: st.window_revision || 0,\n        sensor_revision: st.sensor_revision || 0, store_generation: generation(),\n        manual_setpoint: st.manual_setpoint, config: room, default_schedules: store.default_schedules\n    } };\n}\nfunction pollRooms(store) {\n    const poll = [];\n    for (const [roomId, room] of Object.entries(store.rooms)) {\n        for (const [type, key] of [['temperature', 'temp_sensor'], ['humidity', 'humidity_sensor'],\n            ['window', 'window_sensor'], ['manual_setpoint', 'heater_entity']]) {\n            if (room[key]) poll.push({ type, roomId, entityId: room[key], store_generation: generation() });\n        }\n    }\n    return { payload: poll };\n}\nfunction currentDecision(room, res) {\n    return res.store_generation === generation() && res.window_revision === (room.state.window_revision || 0) &&\n        res.sensor_revision === (room.state.sensor_revision || 0) && res.uncertainty_epoch === (room.state.uncertainty_epoch || 0);\n}\nfunction updateHeating(st, value) {\n    if (st.heating !== value) {\n        if (st.heating === 'heat' || st.heating === 'off') st.toggles = (st.toggles || 0) + 1;\n        st.heating = value;\n        st.lastChange = iso();\n    }\n}\nfunction commandTimer(roomId, action, payload, delay) {\n    return [{ topic: roomId, reset: true }, { topic: roomId, action, payload, delay }];\n}\nfunction updateWindow(roomId, value) {\n    const store = flow.get(STORE_KEY), st = store?.rooms[roomId]?.state;\n    if (!st) return null;\n    const open = value === 'on' || value === 'open';\n    if (!open && value !== 'off' && value !== 'closed') {\n        node.warn(`Ignoring invalid window state for ${roomId}: ${value}`);\n        return null;\n    }\n    if (st.window !== open || (open && !Number.isFinite(st.window_open_since))) {\n        st.window_revision = (st.window_revision || 0) + 1;\n    }\n    if (!open) st.window_open_since = null;\n    else if (st.window !== true || !Number.isFinite(st.window_open_since)) st.window_open_since = Date.now();\n    st.window = open;\n    st.lastUpdate = iso();\n    flow.set(STORE_KEY, store);\n    const remaining = open ? WINDOW_GRACE_MS - (Date.now() - st.window_open_since) : 0;\n    const timer = !open ? { topic: roomId, reset: true } : remaining > 0 ? {\n        action: 'WINDOW_TIMEOUT', topic: roomId,\n        payload: { roomId, openedAt: st.window_open_since, store_generation: generation() }, delay: remaining\n    } : null;\n    return [evaluateRoom(store, roomId), null, timer, null, null];\n}\nfunction requestCommand(res) {\n    const store = flow.get(STORE_KEY), room = store?.rooms[res.roomId];\n    if (!room || !currentDecision(room, res) || !['heat', 'off'].includes(res.nextState)) return null;\n    const st = room.state;\n    const windowExpired = st.window && Number.isFinite(st.window_open_since) && Date.now() - st.window_open_since >= WINDOW_GRACE_MS;\n    if (res.nextState === 'heat' && (windowExpired || !Number.isFinite(res.valid_until) || Date.now() > res.valid_until)) {\n        return [evaluateRoom(store, res.roomId), null, null, null, null];\n    }\n    const pending = st.pending_command;\n    const epoch = st.uncertainty_epoch || 0;\n    if (pending?.nextState === res.nextState && pending.uncertainty_epoch === epoch && Date.now() - pending.sent_at < retryMs(room)) return null;\n    const pendingOther = pending && (pending.nextState !== res.nextState || pending.uncertainty_epoch !== epoch);\n    const newObservation = (st.observation_seq || 0) > (st.command_observation_seq ?? -1);\n    const maxAge = Number.isFinite(room.sensor_max_age_ms) && room.sensor_max_age_ms > 0 ? room.sensor_max_age_ms : 900000;\n    const observedMatches = st.heater_available && Number.isFinite(st.heater_seen_at) && Date.now() - st.heater_seen_at <= maxAge &&\n        st.observed_mode === res.nextState && (res.nextState === 'off' || st.observed_setpoint === 30);\n    if (!pendingOther && !st.force_reconcile) {\n        if (newObservation && observedMatches) {\n            updateHeating(st, res.nextState);\n            st.command_observation_seq = st.observation_seq;\n            flow.set(STORE_KEY, store);\n            return null;\n        }\n        if (!newObservation && st.heating === res.nextState) return null;\n    }\n    if (!pendingOther && st.last_failed_state === res.nextState && Date.now() < (st.next_retry_at || 0)) return null;\n    const id = (flow.get('heating_command_seq') || 0) + 1;\n    flow.set('heating_command_seq', id);\n    const command = { id, roomId: res.roomId, store_generation: generation(), heater_entity: room.heater_entity,\n        nextState: res.nextState, observation_seq: st.observation_seq || 0, sent_at: Date.now(),\n        window_revision: res.window_revision, sensor_revision: res.sensor_revision,\n        valid_until: res.valid_until, uncertainty_epoch: epoch };\n    st.pending_command = command;\n    st.next_retry_at = null;\n    flow.set(STORE_KEY, store);\n    const service = { command, payload: {\n        action: `climate.${res.nextState === 'heat' ? 'set_temperature' : 'set_hvac_mode'}`,\n        data: { entity_id: room.heater_entity, ...(res.nextState === 'heat'\n            ? { temperature: 30, hvac_mode: 'heat' } : { hvac_mode: 'off' }) }\n    } };\n    return [null, null, null, commandTimer(res.roomId, 'COMMAND_TIMEOUT', { command }, retryMs(room)), service];\n}\nfunction commandResult(command, error, cancelled) {\n    const store = flow.get(STORE_KEY), room = store?.rooms[command?.roomId];\n    if (!room || command.heater_entity !== room.heater_entity) return null;\n    const st = room.state;\n    if (command.store_generation !== generation() || st.pending_command?.id !== command.id ||\n        command.uncertainty_epoch !== (st.uncertainty_epoch || 0)) {\n        if (error || cancelled) return null;\n        // A late success is newer uncertainty, not new proof for an older pending reply.\n        st.uncertainty_epoch = (st.uncertainty_epoch || 0) + 1;\n        st.force_reconcile = true;\n        st.heating = 'unknown';\n        flow.set(STORE_KEY, store);\n        return [evaluateRoom(store, command.roomId), null, null, null, null];\n    }\n    st.pending_command = null;\n    if (cancelled) {\n        flow.set(STORE_KEY, store);\n        return [evaluateRoom(store, command.roomId), null, null, null, null];\n    }\n    if (error) {\n        // A transport failure does not prove that the heater ignored the request.\n        st.uncertainty_epoch = (st.uncertainty_epoch || 0) + 1;\n        st.force_reconcile = true;\n        st.last_error = String(error).slice(0, 500);\n        st.last_failed_state = command.nextState;\n        st.next_retry_at = Date.now() + retryMs(room);\n        flow.set(STORE_KEY, store);\n        node.warn(`Heating command failed for ${command.roomId}: ${st.last_error}`);\n        return [null, null, null, commandTimer(command.roomId, 'RETRY_ROOM',\n            { roomId: command.roomId, store_generation: generation() }, retryMs(room)), null];\n    }\n    updateHeating(st, command.nextState);\n    st.command_observation_seq = command.observation_seq;\n    st.last_command_success_at = Date.now();\n    st.last_error = null;\n    st.last_failed_state = null;\n    st.next_retry_at = null;\n    st.force_reconcile = false;\n    flow.set(STORE_KEY, store);\n    // The old watchdog can expire harmlessly; never reset a newer command's timer downstream.\n    return [evaluateRoom(store, command.roomId), null, null, null, null];\n}\n\nswitch (action) {\ncase 'INIT': {\n    const previous = flow.get(STORE_KEY);\n    const ids = new Set([...Object.keys(previous?.rooms || {}), ...Object.keys(p.rooms)]);\n    const lookup = {};\n    for (const [id, room] of Object.entries(p.rooms)) {\n        room.state = { toggles: 0, learned_overshoot: 0, window_open_since: null, manual_override: null,\n            ...room.state, heating: 'unknown', lastChange: iso(), pending_command: null,\n            observation_seq: 0, command_observation_seq: -1, heater_available: false,\n            heater_seen_at: null, uncertainty_epoch: 0, force_reconcile: false, next_retry_at: null, last_error: null };\n        for (const key of ['heater_entity', 'temp_sensor', 'humidity_sensor', 'window_sensor']) {\n            if (room[key]) lookup[room[key]] = id;\n        }\n    }\n    flow.set('heating_generation', (generation() || 0) + 1);\n    flow.set(STORE_KEY, p);\n    flow.set('room_by_heater', lookup);\n    node.status({ fill: 'green', shape: 'dot', text: 'Store Ready' });\n    const resets = [...ids].map(topic => ({ topic, reset: true }));\n    return [null, pollRooms(p), resets, resets, null];\n}\ncase 'WINDOW_STATE': {\n    const room = flow.get(STORE_KEY)?.rooms[p.roomId];\n    return room && p.store_generation === generation() && p.entityId === room.window_sensor ? updateWindow(p.roomId, p.value) : null;\n}\ncase 'WINDOW_TIMEOUT': {\n    const store = flow.get(STORE_KEY), st = store?.rooms[p.roomId]?.state;\n    if (p.store_generation !== generation() || !st?.window || st.window_open_since !== p.openedAt ||\n        Date.now() - p.openedAt < WINDOW_GRACE_MS) return null;\n    return [evaluateRoom(store, p.roomId), null, null, null, null];\n}\ncase 'CHECK_HEALTH': {\n    const store = flow.get(STORE_KEY);\n    return store ? [Object.keys(store.rooms).map(id => evaluateRoom(store, id)), null, null, null, null] : null;\n}\ncase 'REQUEST_COMMAND': return requestCommand(p);\ncase 'COMMAND_RESULT': return commandResult(p.command, p.error, p.cancelled);\ncase 'COMMAND_TIMEOUT': return commandResult(p.command, 'Command timed out');\ncase 'RETRY_ROOM': {\n    const store = flow.get(STORE_KEY);\n    return store?.rooms[p.roomId] && p.store_generation === generation()\n        ? [evaluateRoom(store, p.roomId), null, null, null, null] : null;\n}\ncase 'UPDATE_ROOM_STATE': {\n    const store = flow.get(STORE_KEY), room = store?.rooms[p.roomId];\n    if (!room || !p.state || (p.store_generation !== undefined && !currentDecision(room, p))) return null;\n    if (Object.hasOwn(p.state, 'heating')) updateHeating(room.state, p.state.heating);\n    room.state = { ...room.state, ...p.state, lastEvaluation: iso() };\n    flow.set(STORE_KEY, store);\n    break;\n}\ncase 'EVENT_MESSAGE': {\n    const store = flow.get(STORE_KEY), id = flow.get('room_by_heater')?.[p.entityId];\n    if (!store || !id) return null;\n    if (p.type === 'window') return updateWindow(id, p.value);\n    if (p.type === 'manual_setpoint') store.rooms[id].state.manual_override = p.value;\n    flow.set(STORE_KEY, store);\n    break;\n}\ncase 'TICK': {\n    const store = flow.get(STORE_KEY);\n    return store ? [null, pollRooms(store), null, null, null] : null;\n}\ncase 'DUMP_STORE': node.warn(flow.get(STORE_KEY)); break;\n}\nreturn null;",
+        "outputs": 5,
         "timeout": "",
         "noerr": 0,
         "initialize": "",
@@ -52,9 +52,20 @@
         "x": 310,
         "y": 200,
         "wires": [
-            [],
+            [
+                "ad13caeeafb35d6c"
+            ],
             [
                 "fa235bb0d7dce24a"
+            ],
+            [
+                "window_grace_timer"
+            ],
+            [
+                "command_watchdog"
+            ],
+            [
+                "90b9720699c36d3e"
             ]
         ]
     },
@@ -63,7 +74,7 @@
         "type": "function",
         "z": "fcf1a8e2d668cc6b",
         "name": "Message Dispatcher",
-        "func": "const messages = msg.payload;\nreturn [\n    messages.filter(m => m.type === 'temperature'),\n    messages.filter(m => m.type === 'humidity'),\n    messages.filter(m => m.type === 'window'),\n    messages.filter(m => m.type === 'manual_setpoint')\n];",
+        "func": "const messages = msg.payload.filter(m => typeof m.entityId === 'string' && m.entityId.length > 0);\nreturn [\n    messages.filter(m => m.type === 'temperature'),\n    messages.filter(m => m.type === 'humidity'),\n    messages.filter(m => m.type === 'window'),\n    messages.filter(m => m.type === 'manual_setpoint')\n];",
         "outputs": 4,
         "x": 520,
         "y": 140,
@@ -192,8 +203,8 @@
             {
                 "property": "payload",
                 "propertyType": "msg",
-                "value": "string",
-                "valueType": "entityState"
+                "value": "",
+                "valueType": "entity"
             }
         ],
         "for": "",
@@ -211,13 +222,16 @@
         "type": "function",
         "z": "fcf1a8e2d668cc6b",
         "name": "Smart Normalizer",
-        "func": "const roomId = msg.roomId;\nconst type = msg.type;\nlet val = msg.payload;\n\nlet store = flow.get('heating_store');\nif (!store || !store.rooms[roomId]) return null;\n\nif (type === 'window') val = (val === 'on' || val === 'open');\nelse val = parseFloat(val);\n\nstore.rooms[roomId].state[type] = val;\nstore.rooms[roomId].state.lastUpdate = new Date().toISOString();\nflow.set('heating_store', store);\n\nconst st = store.rooms[roomId].state;\nif (st.temperature !== undefined && st.humidity !== undefined) {\n    msg.payload = {\n        roomId: roomId,\n        temperature: st.temperature,\n        humidity: st.humidity,\n        windowOpen: st.window || false,\n        manual_setpoint: st.manual_setpoint,\n        config: store.rooms[roomId],\n        default_schedules: store.default_schedules\n    };\n    return msg;\n}\nreturn null;",
-        "outputs": 1,
+        "func": "const roomId = msg.roomId;\nconst type = msg.type;\nconst store = flow.get('heating_store');\nconst room = store?.rooms[roomId];\nconst key = { temperature: 'temp_sensor', humidity: 'humidity_sensor', window: 'window_sensor', manual_setpoint: 'heater_entity' }[type];\n// Poll replies and events must still belong to this configuration and sensor.\nif (!room || !key || !room[key] || msg.store_generation !== flow.get('heating_generation') || msg.entityId !== room[key]) return null;\nif (type === 'window') {\n    return [null, { action: 'WINDOW_STATE', payload: {\n        roomId, value: msg.payload, entityId: msg.entityId, store_generation: msg.store_generation\n    } }];\n}\nconst st = room.state;\nconst at = Date.now();\nst.readings_at = st.readings_at || {};\nfunction numeric(value, min, max) {\n    if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) return null;\n    const n = Number(value);\n    return Number.isFinite(n) && n >= min && n <= max ? n : null;\n}\nfunction record(key, value) {\n    st[key] = value;\n    st.readings_at[key] = value === null ? null : at;\n    if (value === null) node.warn(`Invalid ${key} reading for ${roomId}`);\n}\nif (type === 'manual_setpoint') {\n    const entity = msg.payload;\n    const available = Boolean(entity && (!entity.entity_id || entity.entity_id === room.heater_entity) &&\n        typeof entity.state === 'string' && !['unknown', 'unavailable'].includes(entity.state));\n    st.heater_available = available;\n    st.heater_seen_at = available ? at : null;\n    st.observed_mode = available ? entity.state : 'unknown';\n    st.manual_setpoint = available ? numeric(entity.attributes?.temperature, -40, 80) : null;\n    st.observed_setpoint = st.manual_setpoint;\n    st.observation_seq = (st.observation_seq || 0) + 1;\n    record('thermostat_temperature', available ? numeric(entity.attributes?.current_temperature, -40, 80) : null);\n} else {\n    record(type, numeric(msg.payload, type === 'humidity' ? 0 : -40, type === 'humidity' ? 100 : 80));\n}\nst.sensor_revision = (st.sensor_revision || 0) + 1;\nst.lastUpdate = new Date(at).toISOString();\nflow.set('heating_store', store);\n// Emit invalid/incomplete samples too: the controller must explicitly fail off.\nmsg.payload = {\n    roomId, temperature: st.temperature, humidity: st.humidity,\n    windowOpen: st.window || false,\n    window_revision: st.window_revision || 0,\n    sensor_revision: st.sensor_revision,\n    store_generation: flow.get('heating_generation'),\n    manual_setpoint: st.manual_setpoint,\n    config: room, default_schedules: store.default_schedules\n};\nreturn [msg, null];",
+        "outputs": 2,
         "x": 970,
         "y": 200,
         "wires": [
             [
                 "ad13caeeafb35d6c"
+            ],
+            [
+                "d8c73eb35aa5a6d1"
             ]
         ]
     },
@@ -226,7 +240,7 @@
         "type": "function",
         "z": "fcf1a8e2d668cc6b",
         "name": "Heating Controller",
-        "func": "const d = msg.payload;\nconst room = d.config;\nconst now = new Date();\n\n// =====================\n// Konstanten\n// =====================\nconst WINDOW_GRACE_MS = 2 * 60 * 1000;\n\n// =====================\n// Sensor-Handling\n// =====================\nconst hasExternalSensors =\n    d.temperature !== null &&\n    d.temperature !== undefined &&\n    d.humidity !== null &&\n    d.humidity !== undefined;\n\nlet temp, hum, currentVal;\n\nif (hasExternalSensors) {\n    temp = d.temperature;\n    hum = d.humidity;\n\n    const dewPoint = temp - ((100 - hum) / 5);\n    const e = 6.112 * Math.pow(10, (7.5 * dewPoint) / (237.7 + dewPoint));\n    currentVal = Math.round((temp + 0.5555 * (e - 10)) * 10) / 10;\n} else {\n    temp = d.manual_setpoint; // Thermostat-eigener Wert\n    currentVal = temp;\n}\n\n// =====================\n// Zeit / Schedule\n// =====================\nconst currentDay = now.getDay();\nconst currentMin = now.getHours() * 60 + now.getMinutes();\n\nfunction getActiveSchedule() {\n    const parseT = (t) => {\n        const [h, m] = t.split(\":\").map(Number);\n        return h * 60 + m;\n    };\n\n    return (room.schedules || [])\n        .filter(s => {\n            if (!s.days.includes(currentDay)) return false;\n            const start = parseT(s.start);\n            const end = parseT(s.end);\n            return start < end\n                ? currentMin >= start && currentMin < end\n                : currentMin >= start || currentMin < end;\n        })\n        .sort((a, b) => b.humidex_target - a.humidex_target)[0] || null;\n}\n\nconst activeSched =\n    getActiveSchedule() ||\n    (currentDay % 6 === 0\n        ? d.default_schedules.weekend\n        : d.default_schedules.weekday);\n\nlet target = activeSched.humidex_target;\nconst hyst = activeSched.humidex_hysteresis || 1;\n\n// =====================\n// Manual Override\n// =====================\nconst manual = d.manual_setpoint;\nconst isControlCmd = manual === 30 || manual === 5;\n\nlet reason = \"schedule_active\";\nlet manualOverride = false;\n\nif (!isControlCmd && Math.abs(manual - target) > (hyst + 0.5)) {\n    target = manual;\n    reason = \"MANUAL_OVERRIDE\";\n    manualOverride = true;\n}\n\n// =====================\n// Adaptive Learning\n// =====================\nconst learnedOffset = Math.min(\n    Math.max(0, room.state.learned_overshoot || 0),\n    2.0\n);\n\n// =====================\n// Entscheidungslogik\n// =====================\nlet nextState = room.state.heating || \"off\";\n\n// Fenster Hybrid\nif (d.windowOpen) {\n    if (!room.state.window_open_since) {\n        room.state.window_open_since = now.getTime();\n    }\n\n    const openForMs = now.getTime() - room.state.window_open_since;\n\n    if (openForMs >= WINDOW_GRACE_MS) {\n        nextState = \"off\";\n        reason = \"window_open\";\n    } else {\n        reason = \"window_open_grace\";\n    }\n} else {\n    room.state.window_open_since = null;\n\n    if (hasExternalSensors) {\n        if (currentVal < (target - hyst)) {\n            nextState = \"heat\";\n            reason = `heating_to_${target}`;\n        } else {\n            const stopThreshold = room.adaptive_learning\n                ? (target - learnedOffset)\n                : (target + hyst);\n\n            if (currentVal > stopThreshold) {\n                nextState = \"off\";\n                reason = room.adaptive_learning\n                    ? `adaptive_stop_at_${stopThreshold.toFixed(1)}`\n                    : `stop_above_${target + hyst}`;\n            } else {\n                reason = \"within_hysteresis\";\n            }\n        }\n    } else {\n        // Classic Thermostat Mode\n        if (temp < (target - hyst)) {\n            nextState = \"heat\";\n            reason = `heating_to_${target}_classic`;\n        } else if (temp > (target + hyst)) {\n            nextState = \"off\";\n            reason = `stop_above_${target}_classic`;\n        } else {\n            reason = \"within_hysteresis_classic\";\n        }\n    }\n}\n\n// =====================\n// Output\n// =====================\nmsg.payload = {\n    roomId: d.roomId,\n    heater_entity: room.heater_entity,\n    value: currentVal,\n    target,\n    nextState,\n    currentState: room.state.heating,\n    changed: nextState !== room.state.heating,\n    reason,\n    manual_override: manualOverride,\n    adaptive: room.adaptive_learning,\n    has_external_sensors: hasExternalSensors,\n    ts: now.getTime()\n};\n\nnode.status({\n    fill: nextState === \"heat\" ? \"red\" : \"grey\",\n    shape: \"dot\",\n    text: `${currentVal} → ${target} (${reason})`\n});\n\nreturn msg;",
+        "func": "const d = msg.payload;\nconst room = d.config;\nconst st = room.state;\nconst now = new Date();\nconst WINDOW_GRACE_MS = 2 * 60 * 1000;\nconst hasExternalSensors = Boolean(room.temp_sensor || room.humidity_sensor);\nconst required = hasExternalSensors ? ['temperature', 'humidity'] : ['thermostat_temperature'];\nconst valid = (!hasExternalSensors || Boolean(room.temp_sensor && room.humidity_sensor)) && required.every(key =>\n    Number.isFinite(st[key]) && st[key] >= (key === 'humidity' ? 0 : -40) && st[key] <= (key === 'humidity' ? 100 : 80));\nconst maxAge = Number.isFinite(room.sensor_max_age_ms) && room.sensor_max_age_ms > 0 ? room.sensor_max_age_ms : 900000;\nconst fresh = required.every(key => Number.isFinite(st.readings_at?.[key]) &&\n    now.getTime() >= st.readings_at[key] && now.getTime() - st.readings_at[key] <= maxAge);\nconst heaterFresh = st.heater_available === true && Number.isFinite(st.heater_seen_at) &&\n    now.getTime() >= st.heater_seen_at && now.getTime() - st.heater_seen_at <= maxAge;\nlet currentVal = st.thermostat_temperature;\nif (hasExternalSensors && valid) {\n    const dewPoint = d.temperature - ((100 - d.humidity) / 5);\n    const e = 6.112 * Math.pow(10, (7.5 * dewPoint) / (237.7 + dewPoint));\n    currentVal = Math.round((d.temperature + 0.5555 * (e - 10)) * 10) / 10;\n}\nif (!valid || !Number.isFinite(currentVal)) currentVal = null;\n\nconst day = now.getDay();\nconst minute = now.getHours() * 60 + now.getMinutes();\nconst parseT = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };\nconst active = (room.schedules || []).filter(s => {\n    if (!s.days.includes(day)) return false;\n    const start = parseT(s.start), end = parseT(s.end);\n    return start < end ? minute >= start && minute < end : minute >= start || minute < end;\n}).sort((a, b) => b.humidex_target - a.humidex_target)[0]\n    || (day % 6 === 0 ? d.default_schedules.weekend : d.default_schedules.weekday);\nlet target = active.humidex_target;\nconst hyst = active.humidex_hysteresis || 1;\nconst manual = d.manual_setpoint;\nconst manualOverride = Number.isFinite(manual) && manual !== 30 && manual !== 5 && Math.abs(manual - target) > hyst + 0.5;\nif (manualOverride) target = manual;\nconst offset = Math.min(Math.max(0, st.learned_overshoot || 0), 2);\nlet nextState = st.heating === 'heat' ? 'heat' : 'off';\nlet reason = 'within_hysteresis';\nconst windowExpired = d.windowOpen && Number.isFinite(st.window_open_since) && now.getTime() - st.window_open_since >= WINDOW_GRACE_MS;\nif (windowExpired) {\n    nextState = 'off'; reason = 'window_open';\n} else if (!heaterFresh) {\n    nextState = 'off'; reason = st.heater_available ? 'heater_stale' : 'heater_unavailable';\n} else if (!valid || !fresh || currentVal === null) {\n    nextState = 'off'; reason = valid && currentVal !== null ? 'sensor_stale' : 'sensor_unavailable';\n} else if (d.windowOpen) {\n    reason = 'window_open_grace';\n} else if (currentVal < target - hyst) {\n    nextState = 'heat';\n    reason = `heating_to_${target}${hasExternalSensors ? '' : '_classic'}`;\n} else {\n    const stop = hasExternalSensors && room.adaptive_learning ? target - offset : target + hyst;\n    if (currentVal > stop) {\n        nextState = 'off';\n        reason = hasExternalSensors && room.adaptive_learning ? `adaptive_stop_at_${stop.toFixed(1)}` : `stop_above_${stop}`;\n    }\n}\nmsg.payload = {\n    roomId: d.roomId, window_revision: d.window_revision, sensor_revision: d.sensor_revision,\n    store_generation: d.store_generation, uncertainty_epoch: st.uncertainty_epoch || 0,\n    heater_entity: room.heater_entity, value: currentVal, target, nextState,\n    currentState: st.heating, changed: nextState !== st.heating,\n    reason, manual_override: manualOverride, adaptive: room.adaptive_learning,\n    has_external_sensors: hasExternalSensors, ts: now.getTime()\n};\nnode.status({ fill: nextState === 'heat' ? 'red' : 'grey', shape: 'dot', text: `${currentVal} → ${target} (${reason})` });\nreturn msg;",
         "outputs": 1,
         "timeout": "",
         "noerr": 0,
@@ -246,7 +260,7 @@
         "type": "function",
         "z": "fcf1a8e2d668cc6b",
         "name": "Output Dispatcher",
-        "func": "const res = msg.payload;\n\n// --- Home Assistant ---\nlet outHA = null;\nif (res.changed) {\n    outHA = {\n        payload: {\n            action: `climate.${res.nextState === \"heat\" ? \"set_temperature\" : \"set_hvac_mode\"}`,\n            data: {\n                entity_id: res.heater_entity,\n                ...(res.nextState === \"heat\"\n                    ? { temperature: 30, hvac_mode: \"heat\" }\n                    : { hvac_mode: \"off\" })\n            }\n        }\n    };\n}\n\n// --- Store ---\nconst outStore = {\n    action: \"UPDATE_ROOM_STATE\",\n    payload: {\n        roomId: res.roomId,\n        state: {\n            heating: res.nextState,\n            target: res.target,\n            lastReason: res.reason,\n            manual_override: res.manual_override\n        }\n    }\n};\n\n// --- Learning ---\nconst outLearn = { payload: res };\n\n// --- MQTT ---\nconst outMqtt = {\n    topic: `heating/${res.roomId}/state`,\n    payload: {\n        active: res.nextState === \"heat\",\n        target: res.target,\n        value: res.value,\n        reason: res.reason,\n        manual_override: res.manual_override,\n        adaptive: res.adaptive,\n        sensors: res.has_external_sensors ? \"humidex\" : \"classic\",\n        ts: res.ts\n    }\n};\n\nreturn [outHA, outStore, outLearn, outMqtt];",
+        "func": "const res = msg.payload;\nconst room = flow.get('heating_store')?.rooms[res.roomId];\nif (!room || res.store_generation !== flow.get('heating_generation') ||\n    res.window_revision !== (room.state.window_revision || 0) ||\n    res.sensor_revision !== (room.state.sensor_revision || 0) ||\n    res.uncertainty_epoch !== (room.state.uncertainty_epoch || 0)) return null;\nconst required = room.temp_sensor || room.humidity_sensor ? ['temperature', 'humidity'] : ['thermostat_temperature'];\nconst maxAge = Number.isFinite(room.sensor_max_age_ms) && room.sensor_max_age_ms > 0 ? room.sensor_max_age_ms : 900000;\nres.valid_until = Math.min(room.state.heater_seen_at ?? -Infinity,\n    ...required.map(key => room.state.readings_at?.[key] ?? -Infinity)) + maxAge;\nif (room.state.window && Number.isFinite(room.state.window_open_since)) {\n    res.valid_until = Math.min(res.valid_until, room.state.window_open_since + 120000 - 1);\n}\nif (res.nextState === 'heat' && (!Number.isFinite(res.valid_until) || Date.now() > res.valid_until)) return null;\n\nconst request = { action: 'REQUEST_COMMAND', payload: res };\nconst metadata = { action: 'UPDATE_ROOM_STATE', payload: {\n    roomId: res.roomId, store_generation: res.store_generation, uncertainty_epoch: res.uncertainty_epoch,\n    window_revision: res.window_revision, sensor_revision: res.sensor_revision,\n    state: { desired_heating: res.nextState, target: res.target, lastReason: res.reason, manual_override: res.manual_override }\n} };\nconst mqtt = { topic: `heating/${res.roomId}/state`, payload: {\n    active: room.state.heating === 'unknown' ? null : room.state.heating === 'heat',\n    desired_active: res.nextState === 'heat', command_pending: Boolean(room.state.pending_command),\n    last_error: room.state.last_error || null, target: res.target, value: res.value, reason: res.reason,\n    manual_override: res.manual_override, adaptive: res.adaptive,\n    sensors: res.has_external_sensors ? 'humidex' : 'classic', ts: res.ts\n} };\nreturn [request, metadata, { payload: res }, mqtt];",
         "outputs": 4,
         "timeout": "",
         "noerr": 0,
@@ -257,7 +271,7 @@
         "y": 200,
         "wires": [
             [
-                "90b9720699c36d3e"
+                "d8c73eb35aa5a6d1"
             ],
             [
                 "d8c73eb35aa5a6d1"
@@ -293,12 +307,15 @@
         "server": "f661c5bc79190e5c",
         "version": 7,
         "action": "{{payload.action}}",
-        "data": "{\t    \"temperature\": $number(payload.data.temperature),\t    \"hvac_mode\": payload.data.hvac_mode\t}",
+        "data": "(\n  $r := $lookup($flowContext('heating_store').rooms, command.roomId);\n  $now := $millis();\n  $valid := $exists($r) and command.heater_entity = $r.heater_entity\n    and command.store_generation = $flowContext('heating_generation')\n    and command.id = $r.state.pending_command.id\n    and command.uncertainty_epoch = $r.state.uncertainty_epoch\n    and command.window_revision = ($r.state.window_revision ? $r.state.window_revision : 0)\n    and command.sensor_revision = ($r.state.sensor_revision ? $r.state.sensor_revision : 0);\n  $heatSafe := command.nextState != 'heat' or (\n    $type(command.valid_until) = 'number' and $now <= command.valid_until\n    and ($r.state.window != true or $now - $r.state.window_open_since < 120000)\n  );\n  $assert($boolean($valid and $heatSafe), 'Obsolete heating command');\n  payload.data\n)",
         "dataType": "jsonata",
+        "queue": "none",
+        "blockInputOverrides": true,
+        "outputProperties": [],
         "x": 1680,
         "y": 180,
         "wires": [
-            []
+            ["command_result"]
         ]
     },
     {
@@ -443,7 +460,8 @@
             "entity": [
                 "climate.zb_thermos_children",
                 "climate.zb_thermos_sz",
-                "climate.zb_thermos_bad"
+                "climate.zb_thermos_bad",
+                "climate.zb_thermos_play"
             ],
             "substring": [],
             "regex": []
@@ -453,7 +471,7 @@
         "ifState": "",
         "ifStateType": "str",
         "ifStateOperator": "is",
-        "outputOnlyOnStateChange": true,
+        "outputOnlyOnStateChange": false,
         "for": "0",
         "forType": "num",
         "forUnits": "minutes",
@@ -495,8 +513,8 @@
         "type": "function",
         "z": "fcf1a8e2d668cc6b",
         "name": "Event Messenger",
-        "func": "// =====================\n// Event Processor Node\n// =====================\n\nconst store = flow.get('heating_store');\nif (!store) {\n    node.error('Store nicht initialisiert!');\n    return null;\n}\n\nconst ROOM_LOOKUP = flow.get('room_by_heater') || {};\n\nconst now = new Date();\nconst WINDOW_GRACE_MS = 2 * 60 * 1000; // 2 Minuten Fenster-Entprellung\n\n// --- Hilfsfunktionen ---\nfunction getRoomId(entityId) {\n    return ROOM_LOOKUP[entityId] || null;\n}\n\nfunction updateWindowState(room, isOpen) {\n    if (isOpen) {\n        if (!room.state.window_open_since) {\n            room.state.window_open_since = now.getTime();\n        }\n        const openForMs = now.getTime() - room.state.window_open_since;\n        return openForMs >= WINDOW_GRACE_MS;\n    } else {\n        room.state.window_open_since = null;\n        return false;\n    }\n}\n\nfunction markManualOverride(room) {\n    room.state.manual_override_active = true;\n    room.state.last_manual_override = now.toISOString();\n}\n\n// --- Event Verarbeitung ---\nconst event = msg.payload;\nlet roomId = getRoomId(event.data.entity_id);\n\nif (!roomId) {\n    node.warn(`Kein Raum für Entity ${event.data.entity_id} gefunden`);\n    return null;\n}\n\nconst room = store.rooms[roomId];\n\n// --- Fenster Events ---\nif (event.topic.startsWith('binary_sensor.')) {\n    const windowOpen = event.payload === 'on';\n    const shouldStopHeating = updateWindowState(room, windowOpen);\n\n    const payload = {\n        roomId,\n        state: {\n            heating: shouldStopHeating ? 'off' : room.state.heating,\n        },\n        reason: shouldStopHeating ? 'window_open' : 'window_open_grace'\n    };\n    return [{ action: 'UPDATE_ROOM_STATE', payload }, null];\n}\n\n// --- Klima Events ---\nif (event.topic.startsWith('climate.')) {\n    const manualTemp = event.payload === 'heat' ? 30 : 5;\n    markManualOverride(room);\n\n    const payload = {\n        roomId,\n        state: {\n            manual_setpoint: manualTemp,\n            // ggf. auch aktuelle Heizungsstate aktualisieren, wenn relevant\n        },\n        reason: 'manual_override'\n    };\n    return [{ action: 'UPDATE_ROOM_STATE', payload }, null];\n}\n\n// --- Andere Events können hier ergänzt werden ---\n\nreturn null;",
-        "outputs": 1,
+        "func": "const store = flow.get('heating_store');\nif (!store) { node.error('Store nicht initialisiert!'); return null; }\nif (!msg.data || typeof msg.data.entity_id !== 'string' ||\n    typeof msg.topic !== 'string' || typeof msg.payload !== 'string') {\n    node.warn('Invalid event message: expected data.entity_id, topic and payload');\n    return null;\n}\nconst roomId = flow.get('room_by_heater')?.[msg.data.entity_id];\nif (!roomId) { node.warn(`Kein Raum für Entity ${msg.data.entity_id} gefunden`); return null; }\nconst entityId = msg.data.entity_id;\nconst store_generation = flow.get('heating_generation');\nif (msg.topic.startsWith('binary_sensor.')) {\n    return [{ action: 'WINDOW_STATE', payload: { roomId, value: msg.payload, entityId, store_generation } }, null];\n}\nif (msg.topic.startsWith('climate.')) {\n    return [null, { roomId, entityId, store_generation, type: 'manual_setpoint', payload: msg.data.new_state || {\n        entity_id: entityId, state: 'unavailable', attributes: {}\n    } }];\n}\nreturn null;",
+        "outputs": 2,
         "timeout": 0,
         "noerr": 0,
         "initialize": "",
@@ -508,6 +526,99 @@
             [
                 "d8c73eb35aa5a6d1",
                 "95213e71e5df5e7d"
+            ],
+            [
+                "0d8cd1fd0c26ff2a"
+            ]
+        ]
+    },
+    {
+        "id": "command_result",
+        "type": "function",
+        "z": "fcf1a8e2d668cc6b",
+        "name": "Command Result",
+        "func": "if (!msg.command || !Number.isFinite(msg.command.id)) {\n    node.warn('Command result without correlation metadata');\n    return null;\n}\nconst error = msg.error ? (msg.error.message || 'Home Assistant service failed') : null;\nreturn { action: 'COMMAND_RESULT', payload: {\n    command: msg.command, error, cancelled: Boolean(error && error.includes('Obsolete heating command'))\n} };",
+        "outputs": 1,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 1870,
+        "y": 180,
+        "wires": [["d8c73eb35aa5a6d1"]]
+    },
+    {
+        "id": "set_ha_errors",
+        "type": "catch",
+        "z": "fcf1a8e2d668cc6b",
+        "name": "Set HA Errors",
+        "scope": ["90b9720699c36d3e"],
+        "uncaught": false,
+        "x": 1680,
+        "y": 240,
+        "wires": [["command_result"]]
+    },
+    {
+        "id": "command_watchdog",
+        "type": "trigger",
+        "z": "fcf1a8e2d668cc6b",
+        "name": "Command Watchdog",
+        "op1": "",
+        "op2": "",
+        "op1type": "nul",
+        "op2type": "pay",
+        "duration": "30",
+        "extend": false,
+        "overrideDelay": true,
+        "units": "s",
+        "reset": "",
+        "bytopic": "topic",
+        "topic": "topic",
+        "outputs": 1,
+        "x": 550,
+        "y": 550,
+        "wires": [["d8c73eb35aa5a6d1"]]
+    },
+    {
+        "id": "safety_tick",
+        "type": "inject",
+        "z": "fcf1a8e2d668cc6b",
+        "name": "Safety Tick",
+        "props": [
+            { "p": "action", "v": "CHECK_HEALTH", "vt": "str" }
+        ],
+        "repeat": "60",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "x": 90,
+        "y": 500,
+        "wires": [
+            ["d8c73eb35aa5a6d1"]
+        ]
+    },
+    {
+        "id": "window_grace_timer",
+        "type": "trigger",
+        "z": "fcf1a8e2d668cc6b",
+        "name": "Window Grace",
+        "op1": "",
+        "op2": "",
+        "op1type": "nul",
+        "op2type": "pay",
+        "duration": "2",
+        "extend": false,
+        "overrideDelay": true,
+        "units": "min",
+        "reset": "",
+        "bytopic": "topic",
+        "topic": "topic",
+        "outputs": 1,
+        "x": 550,
+        "y": 460,
+        "wires": [
+            [
+                "d8c73eb35aa5a6d1"
             ]
         ]
     },
