@@ -33,7 +33,8 @@ const { harness, nodes, byName } = require('./runtime.cjs');
     const st = h.room('schlafzimmer').state;
     const scope = { roomId: 'schlafzimmer', store_generation: h.observation('schlafzimmer', 'temperature', 10).store_generation,
         window_revision: st.window_revision || 0, sensor_revision: st.sensor_revision || 0,
-        uncertainty_epoch: st.uncertainty_epoch || 0, learning_revision: st.learning_revision || 0 };
+        uncertainty_epoch: st.uncertainty_epoch || 0, learning_revision: st.learning_revision || 0,
+        decision_valid_until: h.now() + 900000 };
     h.run('Store API', { action: 'LEARNING_UPDATE', payload: { ...scope, state: { learned_overshoot: 1 } } });
     h.run('Store API', { action: 'LEARNING_UPDATE', payload: { ...scope, state: { learned_overshoot: 2 } } });
     assert.equal(h.room('schlafzimmer').state.learned_overshoot, 1, 'stale learning update cannot apply twice');
@@ -59,5 +60,16 @@ for (const n of nodes.filter(n => n.type === 'function' && n.name !== 'Store API
     h.send('Store API', old);
     assert.equal(h.room('schlafzimmer').state.temperature, null, 'older observation cannot overwrite newer invalid input');
     assert.equal(h.room('schlafzimmer').state.heating, 'off');
+}
+{
+    const h = harness();
+    const stalePoll = h.observation('schlafzimmer', 'temperature', 10);
+    h.advance(1000);
+    const readAt = h.now();
+    h.send('Smart Normalizer', { roomId: 'schlafzimmer', type: 'temperature', payload: 30 });
+    h.send('Smart Normalizer', stalePoll);
+    assert.equal(h.room('schlafzimmer').state.temperature, 30, 'delayed poll issued before newer reading loses');
+    assert.equal(h.room('schlafzimmer').state.readings_at.temperature, readAt,
+        'delayed poll cannot extend observation age');
 }
 console.log('PASS: Store-only mutations, immutable inputs/snapshots, scoped learning updates and manual-clear revision');

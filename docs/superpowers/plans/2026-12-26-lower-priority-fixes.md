@@ -49,7 +49,7 @@ JSON remains the production artifact; no new build system.
   cutoff exclusions, anomalous peaks, hysteresis RED→GREEN → full suite → commit.
 - [x] MQTT: request/pending, failure, timeout, success, queued notifications
   RED→GREEN → full suite → commit.
-- [ ] Update README, run a fresh read-only review, fix important findings with
+- [x] Update README, run a fresh read-only review, fix important findings with
   failing regressions, rerun checks, commit fixes/docs and push branch.
 
 ## Verification constraints

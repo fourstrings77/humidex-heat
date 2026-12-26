@@ -130,10 +130,30 @@ const observe = (h, state, setpoint = 30) => h.send('Smart Normalizer', {
 {
     const h = harness();
     const before = h.room('schlafzimmer').state.toggles;
+    const st = h.room('schlafzimmer').state;
+    const snapshot = h.run('Store API', { action: 'CHECK_HEALTH' })[0][0].payload;
     h.send('Store API', { action: 'UPDATE_ROOM_STATE', payload: {
-        roomId: 'schlafzimmer', state: { target: 22 }
+        roomId: 'schlafzimmer', store_generation: snapshot.store_generation,
+        window_revision: st.window_revision || 0, sensor_revision: st.sensor_revision || 0,
+        uncertainty_epoch: st.uncertainty_epoch || 0, decision_valid_until: h.now() + 1000,
+        state: { lastReason: 'metadata_only', heating: 'off', last_error: 'spoofed' }
     } });
     assert.equal(h.room('schlafzimmer').state.toggles, before, 'metadata does not count as a heating toggle');
+    assert.equal(h.room('schlafzimmer').state.lastReason, 'metadata_only');
+    assert.equal(h.room('schlafzimmer').state.heating, 'heat', 'metadata cannot spoof confirmed heating');
+    assert.equal(h.room('schlafzimmer').state.last_error, null, 'metadata cannot inject errors');
+    h.send('Store API', { action: 'UPDATE_ROOM_STATE', payload: {
+        roomId: 'schlafzimmer', store_generation: snapshot.store_generation,
+        window_revision: st.window_revision || 0, sensor_revision: st.sensor_revision || 0,
+        uncertainty_epoch: st.uncertainty_epoch || 0, decision_valid_until: h.now() - 1,
+        state: { lastReason: 'expired' }
+    } });
+    assert.equal(h.room('schlafzimmer').state.lastReason, 'metadata_only', 'expired decision cannot update metadata');
+    h.send('Store API', { action: 'UPDATE_ROOM_STATE', payload: {
+        roomId: 'schlafzimmer', state: { target: 29, manual_override_state: { target: 29 } }
+    } });
+    assert.notEqual(h.room('schlafzimmer').state.target, 29, 'unrevisioned metadata cannot alter target');
+    assert.equal(h.room('schlafzimmer').state.manual_override_state, null);
 }
 assert.equal(byName('Set HA').queue, 'none');
 assert.equal(byName('Set HA').dataType, 'jsonata');

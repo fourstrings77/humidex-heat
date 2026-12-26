@@ -89,4 +89,28 @@ for (const reason of ['window_open', 'window_open_grace', 'sensor_unavailable', 
     assert(res.stop_threshold > res.start_threshold, 'adaptive learning cannot invert/erase the hysteresis band');
     assert(res.stop_threshold - res.start_threshold >= 0.199);
 }
+{
+    const h = harness();
+    h.room('kinderzimmer').learning_window_ms = 1000;
+    h.room('kinderzimmer').state.heating = 'off';
+    const sample = t => {
+        h.send('Smart Normalizer', { roomId: 'kinderzimmer', type: 'temperature', payload: t });
+        h.send('Smart Normalizer', { roomId: 'kinderzimmer', type: 'humidity', payload: 50 });
+    };
+    sample(10);
+    assert.equal(h.room('kinderzimmer').state.heating, 'heat', 'confirmed heat command');
+    h.advance(1000);
+    sample(20);
+    assert.equal(h.room('kinderzimmer').state.heating, 'off', 'confirmed stop command');
+    h.advance(500);
+    sample(21);
+    h.advance(1000);
+    sample(21);
+    const learned = h.room('kinderzimmer').state.learned_overshoot;
+    assert(learned > 0, 'wired controller/dispatcher/tracker/store learns confirmed stop');
+    const next = h.run('Heating Controller', h.run('Store API', { action: 'CHECK_HEALTH' })[0]
+        .find(m => m.payload.roomId === 'kinderzimmer')).payload;
+    assert(Math.abs(next.stop_threshold - Math.max(16.2, 17 - learned)) < 0.001,
+        'learned value lowers the real controller stop threshold');
+}
 console.log('PASS: confirmed learning cycles, single EMA updates, precision, exclusions/anomalies and bounded adaptive hysteresis');

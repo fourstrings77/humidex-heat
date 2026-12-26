@@ -83,4 +83,24 @@ function latestDecision(h) {
     assert.equal(h.commands.length, count, 'cleared override invalidates queued target');
     assert.equal(h.room('schlafzimmer').state.target, 5);
 }
+{
+    const h = harness({ at: new Date(2026, 11, 21, 12, 59, 59, 500) });
+    h.room('schlafzimmer').schedules = [
+        { days: [1], start: '12:00', end: '13:00', humidex_target: 21, humidex_hysteresis: 1 },
+        { days: [1], start: '13:00', end: '14:00', humidex_target: 18, humidex_hysteresis: 1 }
+    ];
+    h.hold('Heating Controller');
+    change(h, 30, 23);
+    h.advance(1000);
+    h.releaseNext();
+    h.send('Store API', { action: 'CHECK_HEALTH' });
+    assert.equal(h.room('schlafzimmer').state.target, 18, 'override created before boundary ends at boundary');
+}
+{
+    const h = harness();
+    h.send('Store API', { action: 'EVENT_MESSAGE', payload: {
+        entityId: h.room('schlafzimmer').heater_entity, type: 'manual_setpoint', value: true
+    } });
+    assert.equal(h.room('schlafzimmer').state.manual_override, false, 'legacy event action cannot fabricate override');
+}
 console.log('PASS: event-only manual targets, echo persistence, clear/timeout/schedule reset and stale override rejection');

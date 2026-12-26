@@ -2,11 +2,12 @@
 
 A sophisticated Node-RED flow for intelligent heating automation in Home Assistant, featuring adaptive learning, Humidex-based comfort control, and multi-room scheduling.
 
-> **Verification status:** local regression checks cover window control,
-> thermostat-only measurements, invalid/stale inputs, and command results/retries.
-> Node-RED, actual Trigger scheduling, and live HA execution still require the
-> manual checks below. Adaptive learning is covered by offline checks; its
-> behavior still requires confirmation in a live Node-RED/HA runtime.
+> **Verification status:** offline boundary-simulation checks cover window
+> control, thermostat-only measurements, invalid/stale inputs, command
+> results/retries, observation ordering, schedules, manual overrides, and the
+> wired controller/dispatcher/tracker/store learning chain. They do not run
+> Node-RED, real Trigger scheduling, or the `Set HA` JSONata expression; those
+> still require the live checks below.
 
 ## 🌟 Features
 
@@ -144,8 +145,7 @@ device units and supported modes/setpoints before use.
 **Purpose**: Central state management - the Single Source of Truth  
 **Actions**:
 - `INIT`: Initialize store with configuration
-- `UPDATE_ROOM_STATE`: Update specific room state
-- `EVENT_MESSAGE`: Process external events (window, manual override)
+- `UPDATE_ROOM_STATE`: Apply decision-guarded controller metadata
 - `WINDOW_STATE`: Process window observations from events or polling
 - `WINDOW_TIMEOUT`: Reevaluate a still-open room when its grace timer expires
 - `CHECK_HEALTH`: Reevaluate all rooms without waiting for successful polls
@@ -242,7 +242,8 @@ Window and sensor safety rules still take precedence over manual targets.
 
 #### Window Logic
 - Grace period: 2 minutes before shutting off heat
-- Store API tracks window open duration for events and polls
+- Store API tracks window open duration for events and polls; polls issued
+  before a newer observation cannot overwrite it
 - A per-room `Window Grace` Trigger node reevaluates the controller at expiry
 - Closing cancels that room's timer and immediately reevaluates its schedule
 - Repeated open readings do not extend the original deadline
@@ -257,8 +258,9 @@ Window and sensor safety rules still take precedence over manual targets.
   update: `new = (old × 0.9) + (overshoot × 0.1)`
 - Ignores anomalous overshoots above 3; rounds to 0.001 to preserve small
   overshoots; changes to the learned threshold invalidate queued decisions
-- Learned offset is capped at `hysteresis - 0.2`, keeping a non-overlapping
-  start/stop band (`start = target - hyst`, `stop >= start + 0.2`)
+- Learned offset is capped at `min(2, hysteresis - 0.2)`, keeping a
+  non-overlapping start/stop band (`start = target - hyst`,
+  `stop >= start + 0.2`)
 - Requires external temperature/humidity sensors and
   `adaptive_learning: true`; starts as `learned_overshoot: 0`
 
@@ -513,8 +515,8 @@ Cycle 2:
 - Overshoot: 1.15
 - Learned offset: 0.25 ((0.15 × 0.9) + (1.15 × 0.1))
 
-Learned offset stays below hysteresis - 0.2, so the stop threshold never
-drops into or below the start threshold.
+Learned offset stays at or below `min(2, hysteresis - 0.2)`, so the stop
+threshold never drops into or below the start threshold.
 ```
 
 ## 🤝 Contributing

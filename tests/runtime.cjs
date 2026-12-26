@@ -67,13 +67,14 @@ function harness({ readings = true, service = 'success', at = new Date(2026, 11,
     function observation(roomId, type, payload) {
         const key = { temperature: 'temp_sensor', humidity: 'humidity_sensor', window: 'window_sensor', manual_setpoint: 'heater_entity' }[type];
         return { roomId, type, payload, entityId: flow.get('heating_store')?.rooms[roomId]?.[key],
-            store_generation: flow.get('heating_generation') };
+            store_generation: flow.get('heating_generation'), issued_at: time };
     }
     function send(name, msg) {
         // Test injections represent newly-produced observations. Explicit old metadata stays old.
         if (name === 'Smart Normalizer' && !Object.hasOwn(msg, 'store_generation')) {
             msg = { ...observation(msg.roomId, msg.type, msg.payload), ...msg };
         }
+        if (name === 'Smart Normalizer' && !Object.hasOwn(msg, 'issued_at')) msg = { ...msg, issued_at: time };
         deliver(byName(name).id, msg);
     }
     function advance(ms) {
