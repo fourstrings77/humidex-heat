@@ -42,7 +42,7 @@ JSON remains the production artifact; no new build system.
   `node tests/run.cjs`, diff check → commit.
 - [x] #8: Sunday/Monday and Saturday/Sunday overnight, exclusion boundaries,
   overlaps and queued expiry RED→GREEN → full suite → commit.
-- [ ] #6: real user change, startup/echo suppression, persistence, timeout,
+- [x] #6: real user change, startup/echo suppression, persistence, timeout,
   schedule reset, explicit clear, stale queued target RED→GREEN → full suite →
   commit.
 - [ ] #7: confirmed transitions, small EMA increments, one update per cycle,

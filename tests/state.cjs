@@ -51,4 +51,13 @@ const { harness, nodes, byName } = require('./runtime.cjs');
 for (const n of nodes.filter(n => n.type === 'function' && n.name !== 'Store API')) {
     assert(!n.func.includes('flow.set('), `${n.name} must not write the shared context`);
 }
+{
+    const h = harness();
+    const old = h.run('Smart Normalizer', h.observation('schlafzimmer', 'temperature', 8))[1];
+    h.advance(1);
+    h.send('Smart Normalizer', { roomId: 'schlafzimmer', type: 'temperature', payload: 'unavailable' });
+    h.send('Store API', old);
+    assert.equal(h.room('schlafzimmer').state.temperature, null, 'older observation cannot overwrite newer invalid input');
+    assert.equal(h.room('schlafzimmer').state.heating, 'off');
+}
 console.log('PASS: Store-only mutations, immutable inputs/snapshots, scoped learning updates and manual-clear revision');

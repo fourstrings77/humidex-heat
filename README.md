@@ -5,9 +5,8 @@ A sophisticated Node-RED flow for intelligent heating automation in Home Assista
 > **Verification status:** local regression checks cover window control,
 > thermostat-only measurements, invalid/stale inputs, and command results/retries.
 > Node-RED, actual Trigger scheduling, and live HA execution still require the
-> manual checks below. Manual-override lifecycle, adaptive learning, and
-> overnight weekday selection remain known follow-up issues; descriptions
-> of those features below are not verification claims.
+> manual checks below. Adaptive learning remains under repair; its description
+> below is not yet a verification claim.
 
 ## 🌟 Features
 
@@ -125,6 +124,8 @@ The system is configured via the "Config & Init" inject node with the following 
   (default `900000`, 15 minutes; positive numeric milliseconds)
 - **command_retry_ms**: Service response timeout and subsequent retry backoff
   (default `30000`, 30 seconds; positive numeric milliseconds)
+- **manual_override_ms**: Maximum comfort override duration
+  (default `7200000`, two hours; positive numeric milliseconds)
 
 Temperature inputs and the 30°C control command assume Celsius. Validate
 device units and supported modes/setpoints before use.
@@ -217,9 +218,25 @@ polls share the same attribute normalization.
   old target into a later interval.
 
 #### Manual Override Detection
-- Detects when user manually changes thermostat
-- Exempts control commands (30°C = heat, 5°C = off)
-- Overrides schedule with manual setpoint if deviation > hysteresis + 0.5
+- Only actual setpoint changes in climate events create an override.
+  Startup polling and measurement-only attribute events do not.
+- Targets strictly between 5 and 30 are accepted; 5/30 are reserved control
+  values. Mode-only changes remain schedule-owned.
+- The target uses the room's control metric: humidex in external-sensor
+  mode, °C in thermostat-only mode.
+- Automation may return the TRV display to 30 while retaining the chosen
+  comfort target in Store/MQTT. Its own echoes never reset/extend the override.
+- Override ends at the next schedule transition or after two hours,
+  whichever comes first. The same overnight interval survives midnight.
+  Expiry is applied on evaluation (normally within a safety-tick interval);
+  queued commands and metadata cannot outlive their decision deadline.
+- Clear immediately by sending this message to Store API:
+
+```javascript
+{ action: "CLEAR_MANUAL_OVERRIDE", payload: { roomId: "schlafzimmer" } }
+```
+
+Window and sensor safety rules still take precedence over manual targets.
 
 #### Window Logic
 - Grace period: 2 minutes before shutting off heat
