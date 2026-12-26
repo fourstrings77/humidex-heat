@@ -5,8 +5,8 @@ A sophisticated Node-RED flow for intelligent heating automation in Home Assista
 > **Verification status:** local regression checks cover window control,
 > thermostat-only measurements, invalid/stale inputs, and command results/retries.
 > Node-RED, actual Trigger scheduling, and live HA execution still require the
-> manual checks below. Adaptive learning remains under repair; its description
-> below is not yet a verification claim.
+> manual checks below. Adaptive learning is covered by offline checks; its
+> behavior still requires confirmation in a live Node-RED/HA runtime.
 
 ## 🌟 Features
 
@@ -126,6 +126,8 @@ The system is configured via the "Config & Init" inject node with the following 
   (default `30000`, 30 seconds; positive numeric milliseconds)
 - **manual_override_ms**: Maximum comfort override duration
   (default `7200000`, two hours; positive numeric milliseconds)
+- **learning_window_ms**: Peak-collection window after a confirmed heat→off
+  stop (default `1800000`, 30 minutes; positive numeric milliseconds)
 
 Temperature inputs and the 30°C control command assume Celsius. Validate
 device units and supported modes/setpoints before use.
@@ -248,9 +250,17 @@ Window and sensor safety rules still take precedence over manual targets.
 - Window shutdown does not require temperature or humidity readings
 
 #### Adaptive Learning
-- Adjusts stop threshold based on learned overshoot
-- Prevents temperature overshooting target
-- Applies exponential moving average (90% old, 10% new)
+- Only confirmed `heat`→`off` transitions caused by an adaptive/normal stop
+  start a learning cycle; window, sensor, and heater safety stops cancel it
+- Collects the peak of the actual control value during
+  `learning_window_ms` (default 30 minutes), then applies exactly one EMA
+  update: `new = (old × 0.9) + (overshoot × 0.1)`
+- Ignores anomalous overshoots above 3; rounds to 0.001 to preserve small
+  overshoots; changes to the learned threshold invalidate queued decisions
+- Learned offset is capped at `hysteresis - 0.2`, keeping a non-overlapping
+  start/stop band (`start = target - hyst`, `stop >= start + 0.2`)
+- Requires external temperature/humidity sensors and
+  `adaptive_learning: true`; starts as `learned_overshoot: 0`
 
 **Output**:
 ```javascript
@@ -280,14 +290,16 @@ Window and sensor safety rules still take precedence over manual targets.
 4. **MQTT**: Publishes state for external monitoring
 
 ### 8. Overshoot Tracker
-**Type**: Function  
-**Purpose**: Adaptive learning algorithm  
+**Type**: Function
+**Purpose**: Adaptive learning algorithm
 **Algorithm**:
-1. Records temperature when heating stops
-2. Tracks peak temperature after stop
-3. Calculates overshoot (peak - stop_value)
-4. Updates learned offset with EMA: `new = (old × 0.9) + (overshoot × 0.1)`
-5. Caps overshoot at 3.0°C to ignore anomalies
+1. Verifies decision revisions, data validity, and confirmed store heating mode
+2. Starts a cycle on a confirmed `heat`→`off` adaptive/normal stop
+3. Tracks the peak actual control value within `learning_window_ms`
+4. On window expiry or the next heat start, updates once with
+   `new = (old × 0.9) + (overshoot × 0.1)` and clears the cycle
+5. Ignores overshoots above 3; cancels cycles on safety stops
+6. Sends a scoped `LEARNING_UPDATE` action to Store API
 
 ### 9. Set HA
 **Type**: api-call-service  
@@ -462,6 +474,12 @@ Before deploying, verify in an authorized test Node-RED runtime:
 12. Delay two service replies around a safety-off change: a late heat success
     must cause a newly issued corrective off. An older off acknowledgement
     must not erase that newer uncertainty.
+13. In an external-sensor room with `adaptive_learning: true`, verify one EMA
+    update per completed heat→off cycle, no training on window/sensor stops,
+    and a start/stop band that stays non-overlapping at high learned overshoot.
+14. Confirm an actual user setpoint change survives a 30°C automation echo and
+    ends at the next schedule transition or after `manual_override_ms`;
+    startup polls and measurement-only events must not create an override.
 
 Removing or retargeting a room does not automatically shut down its old
 heater. Explicitly manage the old device before changing ownership/configuration.
@@ -481,21 +499,22 @@ This provides a more accurate measure of perceived temperature than simple therm
 ### Adaptive Learning Example
 
 ```
-Target: 21°C, Hysteresis: 1°C
+Target humidex: 21, Hysteresis: 1, learning_window_ms: 1800000
 
-Cycle 1:
-- Heat stops at 22°C (target + hysteresis)
-- Temperature peaks at 23.5°C
-- Overshoot: 1.5°C
-- Learned offset: 0.15°C (1.5 × 0.1)
+Cycle 1 (classic stop before learning takes effect):
+- Heat stops at 22.0
+- Peak during the collection window: 23.5
+- Overshoot: 1.5
+- Learned offset: 0.15 (1.5 × 0.1)
 
 Cycle 2:
-- Heat stops at 20.85°C (21 - 0.15)
-- Temperature peaks at 22.0°C
-- Overshoot: 1.15°C
-- Learned offset: 0.25°C ((0.15 × 0.9) + (1.15 × 0.1))
+- Start threshold: 20.0, stop threshold: 20.85 (21 - 0.15)
+- Peak during the collection window: 22.0
+- Overshoot: 1.15
+- Learned offset: 0.25 ((0.15 × 0.9) + (1.15 × 0.1))
 
-Over time, the system converges to optimal stop point.
+Learned offset stays below hysteresis - 0.2, so the stop threshold never
+drops into or below the start threshold.
 ```
 
 ## 🤝 Contributing
